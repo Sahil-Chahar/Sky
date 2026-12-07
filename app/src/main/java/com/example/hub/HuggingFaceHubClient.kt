@@ -66,40 +66,6 @@ class HuggingFaceHubClient(
      */
     val curatedStarterAndRecommended: List<HubRepoItem> = listOf(
         HubRepoItem(
-            repoId = "Cactus-Compute/needle3",
-            displayName = "Needle 3 · Tool Calling & Embeddings",
-            author = "Cactus-Compute",
-            downloads = 48200,
-            likes = 640,
-            isGated = false,
-            roleSlot = ModelRoleSlot.TASK,
-            summary = "29 MB grammar-constrained tool calling, structured extraction, and 384-d semantic embeddings (.cact).",
-            recommendedFile = HubModelFile(
-                fileName = "needle3.cact",
-                sizeBytes = 29_100_000L,
-                sha256 = null,
-                quantization = "CQ2 (Cactus)",
-                downloadUrl = "https://huggingface.co/Cactus-Compute/needle3/resolve/main/needle3.cact"
-            )
-        ),
-        HubRepoItem(
-            repoId = "Cactus-Compute/whistle",
-            displayName = "Whistle · 16 kHz Speech-to-Text",
-            author = "Cactus-Compute",
-            downloads = 39500,
-            likes = 510,
-            isGated = false,
-            roleSlot = ModelRoleSlot.SPEECH,
-            summary = "16.9 MB multilingual on-device speech recognition running on the Cactus CPU engine (.cact).",
-            recommendedFile = HubModelFile(
-                fileName = "whistle.cact",
-                sizeBytes = 16_900_000L,
-                sha256 = null,
-                quantization = "CQ2 (Cactus)",
-                downloadUrl = "https://huggingface.co/Cactus-Compute/whistle/resolve/main/whistle.cact"
-            )
-        ),
-        HubRepoItem(
             repoId = "HuggingFaceTB/SmolLM2-360M-Instruct-GGUF",
             displayName = "SmolLM2 360M Instruct (Recommended)",
             author = "HuggingFaceTB",

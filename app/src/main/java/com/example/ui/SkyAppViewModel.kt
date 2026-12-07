@@ -39,6 +39,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 enum class SkyDestination(val title: String) {
@@ -350,52 +352,65 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
                     _streamingThink.value = null
                     _streamingTokensPerSec.value = 0f
 
-                    broker.streamReplyForQuery(
-                        history = historySnapshot,
-                        userPrompt = text,
-                        screenContextSnippet = screenContextText
-                    ).collect { chunk ->
-                        _isReplyWarmingUp.value = chunk.isWarmingUp
-                        _streamingContent.value = chunk.accumulatedContent
-                        _streamingThink.value = chunk.accumulatedThinkContent
-                        _streamingTokensPerSec.value = chunk.tokensPerSec
-                        _thermalBanner.value = chunk.thermalWarning
-                    }
-
-                    val finalReply = _streamingContent.value
-                    val finalThink = _streamingThink.value
-                    val finalTps = _streamingTokensPerSec.value
-                    _isStreaming.value = false
-                    _isReplyWarmingUp.value = false
-
-                    if (finalReply.isNotBlank()) {
-                        val assistantMsg = ChatMessageEntity(
-                            id = System.currentTimeMillis() + 2L,
-                            sessionId = sessionId,
-                            role = "assistant",
-                            content = finalReply,
-                            thinkContent = finalThink,
-                            tokensPerSec = finalTps
-                        )
-                        if (ghost) {
-                            _ghostMessages.value = _ghostMessages.value + assistantMsg
-                        } else {
-                            val savedId = repository.saveMessage(
-                                assistantMsg.copy(id = 0L),
-                                isGhostMode = false
-                            )
-                            broker.embeddingQueue.enqueue(
-                                EmbeddingJob(
-                                    sourceType = "MESSAGE",
-                                    sourceId = savedId,
-                                    sessionId = sessionId,
-                                    text = finalReply,
-                                    isGhostMode = false
-                                )
-                            )
+                    try {
+                        broker.streamReplyForQuery(
+                            history = historySnapshot,
+                            userPrompt = text,
+                            screenContextSnippet = screenContextText
+                        ).collect { chunk ->
+                            _isReplyWarmingUp.value = chunk.isWarmingUp
+                            _streamingContent.value = chunk.accumulatedContent
+                            _streamingThink.value = chunk.accumulatedThinkContent
+                            _streamingTokensPerSec.value = chunk.tokensPerSec
+                            _thermalBanner.value = chunk.thermalWarning
+                        }
+                    } finally {
+                        // Runs on normal completion AND when Stop / a new message cancels this job,
+                        // so a partially generated answer is kept instead of vanishing.
+                        withContext(NonCancellable) {
+                            persistStreamedReply(sessionId, ghost)
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private suspend fun persistStreamedReply(sessionId: Long, ghost: Boolean) {
+        val finalReply = _streamingContent.value
+        val finalThink = _streamingThink.value
+        val finalTps = _streamingTokensPerSec.value
+        _isStreaming.value = false
+        _isReplyWarmingUp.value = false
+
+        if (finalReply.isBlank()) return
+
+        val assistantMsg = ChatMessageEntity(
+            id = System.currentTimeMillis() + 2L,
+            sessionId = sessionId,
+            role = "assistant",
+            content = finalReply,
+            thinkContent = finalThink,
+            tokensPerSec = finalTps
+        )
+        if (ghost) {
+            _ghostMessages.value = _ghostMessages.value + assistantMsg
+        } else {
+            val savedId = repository.saveMessage(
+                assistantMsg.copy(id = 0L),
+                isGhostMode = false
+            )
+            // Engine error notices are shown to the user but never embedded / searched.
+            if (!finalReply.startsWith(LlamaNativeBridge.ERROR_PREFIX)) {
+                broker.embeddingQueue.enqueue(
+                    EmbeddingJob(
+                        sourceType = "MESSAGE",
+                        sourceId = savedId,
+                        sessionId = sessionId,
+                        text = finalReply,
+                        isGhostMode = false
+                    )
+                )
             }
         }
     }
@@ -485,21 +500,15 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
         if (_isDictating.value) return
         viewModelScope.launch {
             _isDictating.value = true
-            val pcm = AudioVadRecorder.recordWithVad(
-                context = app,
-                silenceEndpointMs = settings.value.vadSilenceMs,
-                onRmsUpdate = { _dictationRms.value = it }
-            )
-            val res = broker.processVoiceOrTextCommand(
-                pcm16kMono = pcm,
-                textInput = null,
-                isScreenContextQuery = false,
-                isGhostMode = _isGhostMode.value,
-                autoExecuteTier1 = false
-            )
-            _isDictating.value = false
-            if (res.transcript.isNotBlank()) {
-                onTranscribed(res.transcript)
+            try {
+                val outcome = com.example.engine.SkySpeechToText(app).listenOnce(
+                    onRms = { _dictationRms.value = it }
+                )
+                if (outcome is com.example.engine.SttOutcome.Text && outcome.text.isNotBlank()) {
+                    onTranscribed(outcome.text)
+                }
+            } finally {
+                _isDictating.value = false
             }
         }
     }

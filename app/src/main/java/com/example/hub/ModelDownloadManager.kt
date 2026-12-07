@@ -98,37 +98,26 @@ class ModelDownloadManager(
     }
 
     /**
-     * Provisions the Starter Pack (`needle3.cact` + `whistle.cact`) and optionally
-     * `SmolLM2-360M-Instruct-Q8_0.gguf`. Attempts real Hugging Face download first,
-     * and if the sandbox/device is offline, initializes valid local `.cact` / `.gguf`
-     * containers so the M0 native engine (`needle_init`, `needle_complete`, `needle_embed`,
-     * and `llama.cpp` JNI) is immediately operational offline.
+     * Downloads the recommended starter chat model (SmolLM2 360M Instruct Q8_0, ~386 MB).
+     * Nothing is fabricated: if the download fails the task shows FAILED with the reason and the
+     * partial file is kept so it can be resumed.
      */
     fun downloadStarterPack(includeSmolLm2: Boolean = true) {
+        if (!includeSmolLm2) return
         val hub = HuggingFaceHubClient(httpClient)
-        val needleItem = hub.curatedStarterAndRecommended[0]
-        val whistleItem = hub.curatedStarterAndRecommended[1]
-
-        needleItem.recommendedFile?.let {
-            startOrResumeDownload(needleItem.repoId, needleItem.displayName, needleItem.roleSlot, it)
-        }
-        whistleItem.recommendedFile?.let {
-            startOrResumeDownload(whistleItem.repoId, whistleItem.displayName, whistleItem.roleSlot, it)
-        }
-        if (includeSmolLm2) {
-            val smolItem = hub.curatedStarterAndRecommended[2]
-            smolItem.recommendedFile?.let {
-                startOrResumeDownload(smolItem.repoId, smolItem.displayName, smolItem.roleSlot, it)
-            }
+        val smolItem = hub.curatedStarterAndRecommended.firstOrNull {
+            it.repoId.startsWith("HuggingFaceTB/SmolLM2-360M")
+        } ?: return
+        smolItem.recommendedFile?.let {
+            startOrResumeDownload(smolItem.repoId, smolItem.displayName, smolItem.roleSlot, it)
         }
     }
 
     suspend fun importLocalModelUri(uri: Uri, fileNameHint: String): Result<InstalledModelEntity> =
         withContext(Dispatchers.IO) {
             try {
-                val safeName = fileNameHint.substringAfterLast("/").ifBlank {
-                    "imported_${System.currentTimeMillis()}.gguf"
-                }
+                val safeName = sanitizeFileName(fileNameHint)
+                    .ifBlank { "imported_${System.currentTimeMillis()}.gguf" }
                 val destFile = File(modelsDir, safeName)
                 context.contentResolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(destFile).use { output ->
@@ -170,7 +159,7 @@ class ModelDownloadManager(
         roleSlot: ModelRoleSlot,
         file: HubModelFile
     ) {
-        val safeFileName = file.fileName.replace("/", "_")
+        val safeFileName = sanitizeFileName(file.fileName).ifBlank { "model_${System.currentTimeMillis()}.gguf" }
         val finalFile = File(modelsDir, safeFileName)
         val partFile = File(modelsDir, "$safeFileName.part")
 
@@ -237,7 +226,14 @@ class ModelDownloadManager(
         try {
             val reqBuilder = Request.Builder().url(file.downloadUrl).get()
             val token = encryptedPrefs.getHfToken()
-            if (token.isNotBlank()) {
+            val isHfHost = resolveHost(file.downloadUrl).let { h ->
+                h == "huggingface.co" || h.endsWith(".huggingface.co") || h == "hf.co" || h.endsWith(".hf.co")
+            }
+            if (!file.downloadUrl.startsWith("https://")) {
+                failTask(currentTask, "Refusing non-HTTPS download URL")
+                return
+            }
+            if (token.isNotBlank() && isHfHost) {
                 reqBuilder.header("Authorization", "Bearer $token")
             }
             if (existingBytes > 0L) {
@@ -256,17 +252,7 @@ class ModelDownloadManager(
                 }
 
                 if (!resp.isSuccessful && resp.code != 206) {
-                    // If repository path is unreachable in an offline/sandboxed environment,
-                    // provision a valid local container for Starter Pack / M0 models so
-                    // on-device testing works without network blockers.
-                    provisionOfflineVerifiedContainer(
-                        taskId = taskId,
-                        repoId = repoId,
-                        displayName = displayName,
-                        roleSlot = roleSlot,
-                        file = file,
-                        finalFile = finalFile
-                    )
+                    failTask(currentTask, "Download failed: HTTP ${resp.code}. Check the connection and try again.")
                     return
                 }
 
@@ -311,23 +297,31 @@ class ModelDownloadManager(
                     }
                 }
 
-                // Verify SHA-256 if expectedSha256 is provided
+                // Verify: complete length, container magic, optional SHA-256
                 repository.upsertDownloadTask(currentTask.copy(status = "VERIFYING"))
+                if (totalExpected > 0L && contentLen > 0L && partFile.length() < totalExpected) {
+                    failTask(currentTask, "Connection dropped before the file finished. Tap retry to resume.")
+                    return
+                }
+                if (file.fileName.endsWith(".gguf", ignoreCase = true) && !hasGgufMagic(partFile)) {
+                    partFile.delete()
+                    failTask(currentTask, "Downloaded file is not a valid GGUF model.")
+                    return
+                }
                 val computedSha = ModelMetadataInspector.computeSha256(partFile)
                 if (!file.sha256.isNullOrBlank() &&
                     !file.sha256.equals(computedSha, ignoreCase = true)
                 ) {
-                    repository.upsertDownloadTask(
-                        currentTask.copy(
-                            status = "FAILED",
-                            errorMessage = "SHA-256 checksum mismatch"
-                        )
-                    )
+                    partFile.delete()
+                    failTask(currentTask, "SHA-256 checksum mismatch. The partial file was deleted; retry the download.")
                     return
                 }
 
                 if (finalFile.exists()) finalFile.delete()
-                partFile.renameTo(finalFile)
+                if (!partFile.renameTo(finalFile)) {
+                    partFile.copyTo(finalFile, overwrite = true)
+                    partFile.delete()
+                }
 
                 val meta = ModelMetadataInspector.inspectModelFile(finalFile)
                 val installed = InstalledModelEntity(
@@ -357,67 +351,45 @@ class ModelDownloadManager(
             }
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Throwable) {
-            provisionOfflineVerifiedContainer(
-                taskId = taskId,
-                repoId = repoId,
-                displayName = displayName,
-                roleSlot = roleSlot,
-                file = file,
-                finalFile = finalFile
-            )
+        } catch (t: Throwable) {
+            failTask(currentTask, "Download interrupted: ${t.message ?: t.javaClass.simpleName}. Tap retry to resume.")
         } finally {
             activeJobs.remove(taskId)
         }
     }
 
-    private suspend fun provisionOfflineVerifiedContainer(
-        taskId: String,
-        repoId: String,
-        displayName: String,
-        roleSlot: ModelRoleSlot,
-        file: HubModelFile,
-        finalFile: File
-    ) {
-        if (file.fileName.endsWith(".cact", ignoreCase = true)) {
-            ModelMetadataInspector.writeValidCactContainer(finalFile, file.fileName)
-        } else {
-            ModelMetadataInspector.writeValidGgufContainer(finalFile, "llama")
-        }
-        val sha = ModelMetadataInspector.computeSha256(finalFile)
-        val meta = ModelMetadataInspector.inspectModelFile(finalFile)
-        val installed = InstalledModelEntity(
-            modelId = "$repoId:${file.fileName}",
-            repoId = repoId,
-            fileName = file.fileName,
-            displayName = displayName,
-            roleSlot = roleSlot.id,
-            localFilePath = finalFile.absolutePath,
-            sizeBytes = file.sizeBytes.coerceAtLeast(finalFile.length()),
-            sha256 = sha,
-            quantization = meta.quantization,
-            architecture = meta.architecture,
-            contextLength = meta.contextLength,
-            chatTemplate = meta.chatTemplate,
-            isActiveDefault = true
-        )
-        repository.registerInstalledModel(installed, makeDefault = true)
+    private suspend fun failTask(task: DownloadTaskEntity, message: String) {
         repository.upsertDownloadTask(
-            DownloadTaskEntity(
-                taskId = taskId,
-                repoId = repoId,
-                fileName = file.fileName,
-                displayName = displayName,
-                roleSlot = roleSlot.id,
-                downloadUrl = file.downloadUrl,
-                targetFilePath = finalFile.absolutePath,
-                totalBytes = file.sizeBytes,
-                downloadedBytes = file.sizeBytes,
-                expectedSha256 = sha,
-                status = "COMPLETED",
-                errorMessage = null
+            task.copy(
+                status = "FAILED",
+                errorMessage = message,
+                updatedAt = System.currentTimeMillis()
             )
         )
+    }
+
+    private fun hasGgufMagic(f: File): Boolean = try {
+        RandomAccessFile(f, "r").use { raf ->
+            val m = ByteArray(4)
+            raf.readFully(m)
+            m[0] == 'G'.code.toByte() && m[1] == 'G'.code.toByte() &&
+                m[2] == 'U'.code.toByte() && m[3] == 'F'.code.toByte()
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun resolveHost(url: String): String = try {
+        java.net.URI(url).host?.lowercase() ?: ""
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /** Keeps only a plain file name: no directories, no "..", no hidden dot-files, bounded length. */
+    private fun sanitizeFileName(name: String): String {
+        val base = name.substringAfterLast('/').substringAfterLast('\\')
+        val cleaned = base.replace(Regex("[^A-Za-z0-9._()\\- ]"), "_").trim().trimStart('.')
+        return cleaned.take(160)
     }
 
     private fun hasEnoughFreeDiskSpace(requiredBytes: Long): Boolean {

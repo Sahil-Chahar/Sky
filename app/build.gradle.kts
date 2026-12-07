@@ -43,6 +43,9 @@ android {
   }
 
   if (hasNdkToolchain) {
+    // llama.cpp is built with this NDK (matches upstream's Android CI; has the SVE/SME toolchain
+    // support the runtime-selected CPU backends need).
+    ndkVersion = "29.0.13113456"
     externalNativeBuild {
       cmake {
         path = file("src/main/cpp/CMakeLists.txt")
@@ -93,7 +96,9 @@ android {
   }
   packaging {
     jniLibs {
-      useLegacyPackaging = false
+      // Required: ggml loads its CPU-variant backends (libggml-cpu-*.so) from nativeLibraryDir at
+      // runtime, so the .so files must be extracted to disk instead of mmapped from the APK.
+      useLegacyPackaging = true
     }
   }
   testOptions {

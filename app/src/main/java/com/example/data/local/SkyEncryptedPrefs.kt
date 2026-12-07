@@ -85,10 +85,8 @@ class SkyEncryptedPrefs(context: Context) {
 
     private fun encryptSecret(plainText: String): String {
         if (plainText.isBlank()) return ""
-        val key = getOrCreateAesKey() ?: return Base64.encodeToString(
-            plainText.toByteArray(Charsets.UTF_8),
-            Base64.NO_WRAP
-        )
+        // Fail closed: if the Android Keystore is unavailable, store nothing rather than plaintext.
+        val key = getOrCreateAesKey() ?: return ""
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key)
@@ -100,7 +98,7 @@ class SkyEncryptedPrefs(context: Context) {
             System.arraycopy(cipherBytes, 0, combined, 1 + iv.size, cipherBytes.size)
             Base64.encodeToString(combined, Base64.NO_WRAP)
         } catch (_: Throwable) {
-            Base64.encodeToString(plainText.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            ""
         }
     }
 
@@ -111,17 +109,19 @@ class SkyEncryptedPrefs(context: Context) {
         } catch (_: Throwable) {
             return ""
         }
-        val key = getOrCreateAesKey() ?: return String(raw, Charsets.UTF_8)
+        val key = getOrCreateAesKey() ?: return ""
         return try {
             val ivLen = raw[0].toInt() and 0xFF
-            if (ivLen <= 0 || raw.size <= 1 + ivLen) return String(raw, Charsets.UTF_8)
+            if (ivLen <= 0 || raw.size <= 1 + ivLen) return ""
             val iv = raw.copyOfRange(1, 1 + ivLen)
             val cipherBytes = raw.copyOfRange(1 + ivLen, raw.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-            String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+            val plain = String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+            // A token with control characters would break (or inject into) the HTTP header.
+            if (plain.any { it.code < 0x21 || it.code > 0x7E }) "" else plain
         } catch (_: Throwable) {
-            String(raw, Charsets.UTF_8)
+            ""
         }
     }
 

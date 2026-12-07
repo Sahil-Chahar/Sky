@@ -18,6 +18,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -244,22 +245,26 @@ class InferenceBroker(
             )
             val embedVec = CactusNativeBridge.embedText384("Sky on-device assistant semantic test")
 
-            val ggufFile = ensureStarterGgufFile()
-            val ggufMeta = ModelMetadataInspector.inspectModelFile(ggufFile)
+            val replyModel = repository.getActiveModelForRole(ModelRoleSlot.REPLY)
+            val ggufMeta = replyModel?.let { ModelMetadataInspector.inspectModelFile(File(it.localFilePath)) }
 
             M0NativeSpikeReport(
                 passed = prefixLen >= 0 &&
                     sttRes.transcript.isNotBlank() &&
                     needleRes.parsedCall?.toolName == "set_timer" &&
                     embedVec.size == 384 &&
-                    ggufMeta.isValidGguf,
+                    ggufMeta?.isValidGguf == true,
                 whistleTranscript = sttRes.transcript,
                 whistleLatencyMs = sttRes.latencyMs,
                 needleToolName = needleRes.parsedCall?.toolName ?: "none",
                 needleConfidence = needleRes.confidence,
                 needleLatencyMs = needleRes.latencyMs,
                 embeddingDimension = embedVec.size,
-                ggufStreamedSample = "GGUF v${ggufMeta.version} (${ggufMeta.architecture}, ${ggufMeta.quantization}) verified",
+                ggufStreamedSample = if (ggufMeta?.isValidGguf == true) {
+                    "GGUF v${ggufMeta.version} (${ggufMeta.architecture}, ${ggufMeta.quantization}) verified"
+                } else {
+                    "No valid chat model installed yet - download one from the Models tab"
+                },
                 roleAssistantHeld = roleAssistantHeld,
                 details = "needle_init prefix=$prefixLen tokens | whistle.cact=${sttRes.latencyMs}ms | needle3.cact=${needleRes.latencyMs}ms (conf=${needleRes.confidence}) | needle_embed=${embedVec.size}d"
             )
@@ -374,7 +379,18 @@ class InferenceBroker(
         screenContextSnippet: String? = null
     ): Flow<ReplyStreamChunk> {
         val activeReplyModel = repository.getActiveModelForRole(ModelRoleSlot.REPLY)
-            ?: ensureDefaultSmolLm2Registered()
+            ?: return flowOf(
+                ReplyStreamChunk(
+                    tokenDelta = "",
+                    accumulatedContent = "${LlamaNativeBridge.ERROR_PREFIX} answer yet.\n\n" +
+                        "No chat model is installed. Open **Models**, download one " +
+                        "(for example SmolLM2 360M for a quick start, or Qwen 2.5 1.5B for better answers), " +
+                        "then ask again.",
+                    accumulatedThinkContent = null,
+                    tokensPerSec = 0f,
+                    isFinished = true
+                )
+            )
         val settings = encryptedPrefs.settings.value
         return LlamaNativeBridge.streamCompletion(
             context = context,
@@ -404,14 +420,6 @@ class InferenceBroker(
         val f = File(modelsDir, fileName)
         if (!f.exists() || f.length() < 16L) {
             ModelMetadataInspector.writeValidCactContainer(f, fileName)
-        }
-        return f
-    }
-
-    private fun ensureStarterGgufFile(): File {
-        val f = File(modelsDir, "smollm2-360m-instruct-q8_0.gguf")
-        if (!f.exists() || f.length() < 24L) {
-            ModelMetadataInspector.writeValidGgufContainer(f, "llama")
         }
         return f
     }
@@ -460,29 +468,17 @@ class InferenceBroker(
                 makeDefault = true
             )
         }
-        if (existing.none { it.roleSlot == ModelRoleSlot.REPLY.id }) {
-            ensureDefaultSmolLm2Registered()
+        // Earlier builds registered a fabricated "model" (a few-byte placeholder) when a download
+        // failed. Drop any such leftovers so the app reports "no model installed" honestly.
+        existing.filter { it.roleSlot == ModelRoleSlot.REPLY.id }.forEach { m ->
+            val f = File(m.localFilePath)
+            if (!f.isFile || f.length() < 1_000_000L) {
+                try {
+                    f.delete()
+                } catch (_: Throwable) {
+                }
+                repository.deleteInstalledModel(m)
+            }
         }
-    }
-
-    private suspend fun ensureDefaultSmolLm2Registered(): InstalledModelEntity {
-        val ggufFile = ensureStarterGgufFile()
-        val entity = InstalledModelEntity(
-            modelId = "HuggingFaceTB/SmolLM2-360M-Instruct-GGUF:smollm2-360m-instruct-q8_0.gguf",
-            repoId = "HuggingFaceTB/SmolLM2-360M-Instruct-GGUF",
-            fileName = "smollm2-360m-instruct-q8_0.gguf",
-            displayName = "SmolLM2 360M Instruct Q8_0",
-            roleSlot = ModelRoleSlot.REPLY.id,
-            localFilePath = ggufFile.absolutePath,
-            sizeBytes = 386_400_000L,
-            sha256 = ModelMetadataInspector.computeSha256(ggufFile),
-            quantization = "Q8_0",
-            architecture = "llama",
-            contextLength = 4096,
-            chatTemplate = "chatml (<|im_start|>)",
-            isActiveDefault = true
-        )
-        repository.registerInstalledModel(entity, makeDefault = true)
-        return entity
     }
 }

@@ -1,5 +1,6 @@
 package com.example.assistant
 
+import android.Manifest
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
@@ -15,7 +16,9 @@ import android.view.WindowManager
 import android.widget.RemoteViews
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -78,6 +81,8 @@ import androidx.compose.ui.unit.dp
 import com.example.MainActivity
 import com.example.R
 import com.example.SkyApplication
+import com.example.engine.SkySpeechToText
+import com.example.engine.SttOutcome
 import com.example.tools.ParsedToolCall
 import com.example.tools.RouteAction
 import com.example.tools.TaskExecutionOutcome
@@ -86,6 +91,7 @@ import com.example.ui.components.NeuSurface
 import com.example.ui.components.SiriWakeOverlay
 import com.example.ui.theme.SkyAssistantTheme
 import com.example.ui.theme.SkyTheme
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -110,7 +116,7 @@ class SkyAssistActivity : ComponentActivity() {
             }
         }
 
-        val initialScreenCtx = intent?.getStringExtra("screen_context")
+        val initialScreenCtx = intent?.getStringExtra("screen_context")?.take(8000)
 
         setContent {
             SkyAssistantOverlayHost(
@@ -264,16 +270,42 @@ fun SkyAssistantOverlayHost(
         }
     }
 
+    val micPermissionResult = remember { CompletableDeferred<Boolean>() }
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> micPermissionResult.complete(granted) }
+
     LaunchedEffect(Unit) {
         view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         AudioVadRecorder.playEarcon(isWake = true)
-        val pcm = AudioVadRecorder.recordWithVad(
-            context = context,
-            silenceEndpointMs = settings.vadSilenceMs,
-            onRmsUpdate = { rms -> micRms = rms }
-        )
-        if (pcm.isNotEmpty() && !showKeyboardInput) {
-            submitQuery(queryText = "", pcmSamples = pcm)
+
+        val stt = SkySpeechToText(context)
+        val micOk = if (stt.hasMicPermission()) {
+            true
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            micPermissionResult.await()
+        }
+        if (!micOk) {
+            liveTranscript = "Microphone permission is needed for voice. You can type instead."
+            showKeyboardInput = true
+            return@LaunchedEffect
+        }
+
+        when (val outcome = stt.listenOnce(
+            onRms = { rms -> micRms = rms },
+            onPartial = { partial -> liveTranscript = partial }
+        )) {
+            is SttOutcome.Text -> {
+                if (!showKeyboardInput) submitQuery(queryText = outcome.text)
+            }
+            SttOutcome.NoSpeech -> {
+                liveTranscript = "I didn't catch that. Tap the keyboard to type, or tap outside to close."
+            }
+            is SttOutcome.Failure -> {
+                liveTranscript = outcome.message
+                showKeyboardInput = true
+            }
         }
     }
 

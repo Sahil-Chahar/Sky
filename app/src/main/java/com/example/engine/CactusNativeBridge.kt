@@ -109,15 +109,14 @@ object CactusNativeBridge {
 
         val resolvedText = when {
             !spokenHint.isNullOrBlank() -> spokenHint.trim()
-            rms < 0.004f -> ""
-            else -> "What is my battery status"
+            else -> "" // real speech-to-text lives in SkySpeechToText; never invent a sentence
         }
         val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(8L)
         return SttTranscriptionResult(
             transcript = resolvedText,
             latencyMs = elapsed,
             rmsEnergy = rms,
-            engineName = "whistle.cact"
+            engineName = "none (use SkySpeechToText)"
         )
     }
 

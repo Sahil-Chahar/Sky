@@ -399,9 +399,33 @@ class SkyTaskExecutor(
         }
     }
 
+    /**
+     * Only plain phone numbers may be dialed / texted. Rejects USSD / MMI codes ("*#06#", "*21*..#"),
+     * premium short codes and free text that was never resolved to a contact.
+     */
+    private fun isSafeDialTarget(number: String): Boolean {
+        val n = number.trim()
+        if (n.isEmpty() || n.contains('*') || n.contains('#')) return false
+        if (!n.all { it.isDigit() || it == '+' || it == '-' || it == ' ' || it == '(' || it == ')' }) return false
+        val digits = n.count { it.isDigit() }
+        // 7+ digits (or an explicit international "+" prefix): blocks 4-6 digit premium short codes
+        return digits in 7..15 || (n.startsWith("+") && digits in 5..15)
+    }
+
+    private fun unresolvedRecipientOutcome(toolName: String, recipient: String): TaskExecutionOutcome =
+        TaskExecutionOutcome(
+            toolName = toolName,
+            title = "Contact not found · $recipient",
+            spokenSummary = "I couldn't find a valid phone number for \"$recipient\". " +
+                "Say the full number or add the contact first.",
+            executionPathUsed = "Number validation (blocked)",
+            isReversible = false
+        )
+
     private fun runPlaceCall(args: Map<String, String>): TaskExecutionOutcome {
         val recipient = args["recipient"]?.trim() ?: ""
         val number = resolveContactPhoneNumber(recipient) ?: recipient
+        if (!isSafeDialTarget(number)) return unresolvedRecipientOutcome("place_call", recipient)
         return try {
             val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(number)}"))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -435,10 +459,25 @@ class SkyTaskExecutor(
         val recipient = args["recipient"]?.trim() ?: ""
         val body = args["message"]?.trim() ?: ""
         val number = resolveContactPhoneNumber(recipient) ?: recipient
+        if (!isSafeDialTarget(number)) return unresolvedRecipientOutcome("send_sms", recipient)
+        if (body.isBlank()) {
+            return TaskExecutionOutcome(
+                toolName = "send_sms",
+                title = "Empty message",
+                spokenSummary = "What should the message say?",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
+        }
         return try {
             val smsManager = context.getSystemService(SmsManager::class.java)
                 ?: @Suppress("DEPRECATION") SmsManager.getDefault()
-            smsManager.sendTextMessage(number, null, body, null, null)
+            val parts = smsManager.divideMessage(body)
+            if (parts.size > 1) {
+                smsManager.sendMultipartTextMessage(number, null, parts, null, null)
+            } else {
+                smsManager.sendTextMessage(number, null, body, null, null)
+            }
             TaskExecutionOutcome(
                 toolName = "send_sms",
                 title = "Sent SMS to $recipient",

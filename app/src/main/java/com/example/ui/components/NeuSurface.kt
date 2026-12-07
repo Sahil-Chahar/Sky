@@ -243,7 +243,7 @@ fun NeuSurface(
                 brush = Brush.linearGradient(
                     colors = listOf(topLeftTint, baseFill, bottomRightTint),
                     start = Offset.Zero,
-                    end = Offset(800f, 800f)
+                    end = Offset.Infinite
                 ),
                 shape = shape
             )
