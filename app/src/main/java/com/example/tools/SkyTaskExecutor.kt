@@ -665,16 +665,21 @@ class SkyTaskExecutor(
             )
         }
 
-        val panelAction = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Settings.Panel.ACTION_INTERNET_CONNECTIVITY
-        } else {
-            @Suppress("DEPRECATION")
-            Settings.Panel.ACTION_WIFI
+        val panelAction = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                Settings.Panel.ACTION_INTERNET_CONNECTIVITY
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                @Suppress("DEPRECATION")
+                Settings.Panel.ACTION_WIFI
+            }
+            else -> Settings.ACTION_WIFI_SETTINGS
         }
-        val pathLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            "Settings.Panel.ACTION_INTERNET_CONNECTIVITY"
-        } else {
-            "Settings.Panel.ACTION_WIFI"
+        val pathLabel = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                "Settings.Panel.ACTION_INTERNET_CONNECTIVITY"
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                "Settings.Panel.ACTION_WIFI"
+            else -> "Settings.ACTION_WIFI_SETTINGS"
         }
 
         try {

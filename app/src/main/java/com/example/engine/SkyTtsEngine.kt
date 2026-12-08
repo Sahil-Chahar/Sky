@@ -30,26 +30,30 @@ class SkyTtsEngine(context: Context) {
     init {
         try {
             tts = TextToSpeech(context.applicationContext) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    isReady = true
-                    tts?.language = Locale.getDefault()
-                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {
-                            _isSpeaking.value = true
-                            _ttsPulse.value = 0.75f
-                        }
+                try {
+                    if (status == TextToSpeech.SUCCESS) {
+                        isReady = true
+                        tts?.language = Locale.getDefault()
+                        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) {
+                                _isSpeaking.value = true
+                                _ttsPulse.value = 0.75f
+                            }
 
-                        override fun onDone(utteranceId: String?) {
-                            _isSpeaking.value = false
-                            _ttsPulse.value = 0f
-                        }
+                            override fun onDone(utteranceId: String?) {
+                                _isSpeaking.value = false
+                                _ttsPulse.value = 0f
+                            }
 
-                        @Deprecated("Deprecated in Java")
-                        override fun onError(utteranceId: String?) {
-                            _isSpeaking.value = false
-                            _ttsPulse.value = 0f
-                        }
-                    })
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(utteranceId: String?) {
+                                _isSpeaking.value = false
+                                _ttsPulse.value = 0f
+                            }
+                        })
+                    }
+                } catch (_: Throwable) {
+                    isReady = false
                 }
             }
         } catch (_: Throwable) {
