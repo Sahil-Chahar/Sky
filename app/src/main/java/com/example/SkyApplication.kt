@@ -8,6 +8,8 @@ import com.example.data.repository.SkyRepository
 import com.example.engine.InferenceBroker
 import com.example.hub.HuggingFaceHubClient
 import com.example.hub.ModelDownloadManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,7 +36,9 @@ class SkyApplication : Application() {
     lateinit var downloadManager: ModelDownloadManager
         private set
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val appScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
+    )
 
     override fun onCreate() {
         super.onCreate()
@@ -59,8 +63,13 @@ class SkyApplication : Application() {
         )
 
         appScope.launch {
-            inferenceBroker.ensureDefaultModelsBootstrapped()
-            inferenceBroker.warmUpNeedleAndWhistle()
+            try {
+                inferenceBroker.ensureDefaultModelsBootstrapped()
+                inferenceBroker.warmUpNeedleAndWhistle()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            }
         }
     }
 
