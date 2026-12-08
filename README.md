@@ -10,17 +10,17 @@ Long-pressing the power button wakes Sky with a 60 fps **Siri Glow** (Android 13
 
 ### Option A: Install via ADB (Computer + USB Debugging)
 ```bash
-# Build and install directly onto a connected arm64-v8a Android 10+ device:
-./gradlew installDebug -PenableNativeBuild=true
+# Build and install directly onto a connected arm64-v8a Android 8.0+ device:
+gradle :app:installDebug -PenableNativeBuild=true
 
-# Or install a pre-built APK downloaded from GitHub Actions:
+# Or install a pre-built APK downloaded from GitHub Releases or Actions:
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ### Option B: Direct On-Device Sideload (No Computer Required)
-1. Open the **Actions** tab of this GitHub repository on your Android phone.
-2. Select the latest **Build Sky Android APK** workflow run and download the `sky-assistant-debug-apk` artifact.
-3. Extract `app-debug.apk` and tap it in your Android **Files** app (grant *"Install unknown apps"* if prompted).
+1. **Recommended (Direct `.apk` without `.zip`)**: Open the **Releases** page of this GitHub repository on your Android phone, select **Sky Debug APK (Latest)**, and download `Sky-arm64-v8a-debug.apk` directly, then tap it to install (grant *"Install unknown apps"* if prompted).
+2. **Via GitHub Actions Artifact**: If downloading `sky-assistant-arm64-v8a-debug-apk` from the **Actions** tab, GitHub downloads a `.zip` archive (`sky-assistant-arm64-v8a-debug-apk.zip`). You must **unzip/extract** `Sky-arm64-v8a-debug.apk` first in your **Files** app before tapping to install — opening or renaming the `.zip` directly will fail with *"There is a problem while parsing the package"*.
+3. **Requirements & Reinstall Note**: Requires **Android 8.0+ (API 26+)** on an **`arm64-v8a`** device. If you previously installed an older CI build, uninstall it first if the ephemeral CI debug certificate changed.
 
 ---
 
@@ -71,4 +71,4 @@ To download gated repositories (such as official `meta-llama/Llama-3.2-1B-Instru
 | **Risk-Tiered Silent Executor** | **21 built-in tools**: **Tier 1** executes immediately at confidence $\ge 0.70$ (or $\ge 0.45$ with trigger keyword) and shows **Undo** strictly where reversible (`flashlight`, `volume`, `brightness`, `do_not_disturb`, `add_task`, `complete_task`, `take_note`, `create_calendar_event`); **Tier 2** (`send_sms`, `place_call`) requires confidence $\ge 0.85$, device unlock, and a **3-second cancelable countdown** |
 | **Conversational Reply Engine** | `llama.cpp` JNI (`libllama_jni.so`), loaded **only after the router returns `RouteToReplyModel`** so Reply GGUF weights never contend with Whistle/Needle during voice wake |
 | **Screen Context Security** | *"Ask about this screen"* (`onHandleAssist` / `AssistStructure`) routes strictly to the Reply GGUF with **all tools disabled** so untrusted on-screen text cannot steer tool calls |
-| **16 KB Page Alignment** | Configured in `app/src/main/cpp/CMakeLists.txt` with `-Wl,-z,max-page-size=16384` and `useLegacyPackaging = false` for Android 15/16 compatibility |
+| **16 KB Page Alignment** | Configured in `app/src/main/cpp/CMakeLists.txt` with `-Wl,-z,max-page-size=16384` and `useLegacyPackaging = true` so `ggml` runtime CPU backend `.so` libraries extract cleanly to `nativeLibraryDir` |

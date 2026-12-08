@@ -1,4 +1,3 @@
-
 name: Build Sky Android APK
 
 on:
@@ -9,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-debug-apk:
@@ -43,6 +42,8 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
 
       - name: Generate Debug Keystore
         run: |
@@ -53,17 +54,45 @@ jobs:
             -keypass android \
             -keyalg RSA \
             -keysize 2048 \
+            -sigalg SHA256withRSA \
             -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
       - name: Build Debug APK
-        run: gradle :app:assembleDebug -PenableNativeBuild=true
+        run: gradle :app:assembleDebug -PenableNativeBuild=true --no-daemon --stacktrace
 
-      - name: Upload APK
+      - name: Verify Debug APK
+        run: |
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK="app/build/outputs/apk/debug/Sky-arm64-v8a-debug.apk"
+          test -s "$APK"
+          BUILD_TOOLS="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/36.0.0"
+          "$BUILD_TOOLS/zipalign" -c 4 "$APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 30
+          cp "$APK" "$RELEASE_APK"
+
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: sky-assistant-arm64-v8a-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/Sky-arm64-v8a-debug.apk
           if-no-files-found: error
           retention-days: 14
-          
+
+      - name: Publish Direct APK Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RELEASE_APK="app/build/outputs/apk/debug/Sky-arm64-v8a-debug.apk"
+          if gh release view latest-debug >/dev/null 2>&1; then
+            gh release upload latest-debug "$RELEASE_APK" --clobber || \
+              echo "::warning::Could not update GitHub Release (check workflow write permissions); use the zipped workflow artifact instead."
+          else
+            gh release create latest-debug "$RELEASE_APK" \
+              --title "Sky Debug APK (Latest)" \
+              --notes "Direct arm64-v8a debug APK download (Android 8.0+ / API 26+). Download Sky-arm64-v8a-debug.apk directly without unzipping. If upgrading from an earlier CI build signed with a different debug key, uninstall the existing Sky app first." \
+              --prerelease || \
+              echo "::warning::Could not create GitHub Release (check workflow write permissions); use the zipped workflow artifact instead."
+          fi

@@ -757,9 +757,11 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
     companion object {
         fun isAssistantRoleHeld(context: Context): Boolean {
             return try {
-                val rm = context.getSystemService(RoleManager::class.java)
-                val roleHeld = rm?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
-                if (roleHeld) return true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val rm = context.getSystemService(RoleManager::class.java)
+                    val roleHeld = rm?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
+                    if (roleHeld) return true
+                }
                 val secureAssist = Settings.Secure.getString(
                     context.contentResolver,
                     "assistant"
