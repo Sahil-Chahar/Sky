@@ -30,7 +30,6 @@ import com.example.hub.HubModelFile
 import com.example.hub.HubRepoItem
 import com.example.tools.ParsedToolCall
 import com.example.tools.RouteAction
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -171,12 +170,7 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
 
     init {
         viewModelScope.launch {
-            try {
-                runM0NativeSpikeVerification()
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-            }
+            runM0NativeSpikeVerification()
         }
     }
 

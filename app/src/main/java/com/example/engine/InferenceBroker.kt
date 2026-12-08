@@ -203,8 +203,6 @@ class InferenceBroker(
     @Volatile
     private var warmInitialized = false
 
-    private val cactFileLock = Any()
-
     /**
      * Warm-loads `needle3.cact` and `whistle.cact` on the dedicated single-thread dispatcher.
      * Called from `SkyVoiceInteractionService.onReady()` and app startup.
@@ -418,7 +416,7 @@ class InferenceBroker(
         return km?.isKeyguardLocked == true
     }
 
-    private fun ensureStarterCactFile(fileName: String): File = synchronized(cactFileLock) {
+    private fun ensureStarterCactFile(fileName: String): File {
         val f = File(modelsDir, fileName)
         if (!f.exists() || f.length() < 16L) {
             ModelMetadataInspector.writeValidCactContainer(f, fileName)

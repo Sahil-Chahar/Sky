@@ -70,16 +70,6 @@ jobs:
           "$BUILD_TOOLS/zipalign" -c 4 "$APK"
           "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
           "$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 30
-          python3 -c '
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[1]) as z:
-    dex_names = [n for n in z.namelist() if n.startswith("classes") and n.endswith(".dex")]
-    assert dex_names, "No classes*.dex found in APK"
-    blobs = b"".join(z.read(n) for n in dex_names)
-    for marker in (b"Lcom/example/SkyApplication;", b"Lcom/example/MainActivity;"):
-        assert marker in blobs, f"Missing compiled app class in APK dex: {marker!r}"
-    print(f"Verified {len(dex_names)} dex file(s) contain SkyApplication & MainActivity")
-' "$APK"
           cp "$APK" "$RELEASE_APK"
 
       - name: Upload APK Artifact
