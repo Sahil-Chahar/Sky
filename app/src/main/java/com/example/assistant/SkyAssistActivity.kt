@@ -8,8 +8,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.service.quicksettings.TileService
 import android.view.HapticFeedbackConstants
 import android.view.WindowManager
@@ -30,6 +33,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -77,7 +82,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.SkyApplication
@@ -91,7 +98,6 @@ import com.example.ui.components.NeuSurface
 import com.example.ui.components.SiriWakeOverlay
 import com.example.ui.theme.SkyAssistantTheme
 import com.example.ui.theme.SkyTheme
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -127,6 +133,7 @@ class SkyAssistActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SkyAssistantOverlayHost(
     initialScreenContext: String? = null,
@@ -157,11 +164,15 @@ fun SkyAssistantOverlayHost(
     var streamedReplyText by remember { mutableStateOf("") }
     var isReplyWarmingUp by remember { mutableStateOf(false) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
+    var listeningJob by remember { mutableStateOf<Job?>(null) }
+    var pendingPermFixAction by remember { mutableStateOf<String?>(null) }
 
     fun submitQuery(queryText: String, pcmSamples: FloatArray? = null, useScreenCtx: Boolean = isScreenContextMode) {
         activeJob?.cancel()
         activeJob = scope.launch {
             phase = AssistantOverlayPhase.THINKING
+            taskOutcome = null
+            undoStatusMessage = null
             val result = broker.processVoiceOrTextCommand(
                 pcm16kMono = pcmSamples,
                 textInput = queryText,
@@ -198,6 +209,7 @@ fun SkyAssistantOverlayHost(
                         }
                         val callToRun = pendingTier2Call
                         if (callToRun != null) {
+                            pendingTier2Call = null
                             phase = AssistantOverlayPhase.EXECUTING_TASK
                             val outcome = broker.taskExecutor.executeToolCall(
                                 transcript = result.transcript,
@@ -270,48 +282,75 @@ fun SkyAssistantOverlayHost(
         }
     }
 
-    val micPermissionResult = remember { CompletableDeferred<Boolean>() }
+    fun startListening() {
+        listeningJob?.cancel()
+        listeningJob = scope.launch {
+            phase = AssistantOverlayPhase.LISTENING
+            liveTranscript = ""
+            val stt = SkySpeechToText(context)
+            when (val outcome = stt.listenOnce(
+                onRms = { rms -> micRms = rms },
+                onPartial = { partial -> liveTranscript = partial }
+            )) {
+                is SttOutcome.Text -> {
+                    if (!showKeyboardInput) submitQuery(queryText = outcome.text)
+                }
+                SttOutcome.NoSpeech -> {
+                    phase = AssistantOverlayPhase.IDLE
+                    liveTranscript = "I didn't catch that. Tap mic to retry or keyboard to type."
+                }
+                is SttOutcome.Failure -> {
+                    phase = AssistantOverlayPhase.IDLE
+                    liveTranscript = outcome.message
+                    showKeyboardInput = true
+                }
+            }
+        }
+    }
+
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { granted -> micPermissionResult.complete(granted) }
+    ) { granted ->
+        if (granted) {
+            startListening()
+        } else {
+            phase = AssistantOverlayPhase.IDLE
+            liveTranscript = "Microphone permission is needed for voice. You can type instead."
+            showKeyboardInput = true
+        }
+    }
+
+    val toolPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingPermFixAction
+        pendingPermFixAction = null
+        liveTranscript = if (granted) {
+            "Permission granted. Please repeat your command."
+        } else {
+            "Permission denied (${action ?: "required"}). You can enable it in Android Settings."
+        }
+    }
 
     LaunchedEffect(Unit) {
         view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         AudioVadRecorder.playEarcon(isWake = true)
 
-        val stt = SkySpeechToText(context)
-        val micOk = if (stt.hasMicPermission()) {
-            true
+        val micOk = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (micOk) {
+            startListening()
         } else {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            micPermissionResult.await()
-        }
-        if (!micOk) {
-            liveTranscript = "Microphone permission is needed for voice. You can type instead."
-            showKeyboardInput = true
-            return@LaunchedEffect
-        }
-
-        when (val outcome = stt.listenOnce(
-            onRms = { rms -> micRms = rms },
-            onPartial = { partial -> liveTranscript = partial }
-        )) {
-            is SttOutcome.Text -> {
-                if (!showKeyboardInput) submitQuery(queryText = outcome.text)
-            }
-            SttOutcome.NoSpeech -> {
-                liveTranscript = "I didn't catch that. Tap the keyboard to type, or tap outside to close."
-            }
-            is SttOutcome.Failure -> {
-                liveTranscript = outcome.message
-                showKeyboardInput = true
-            }
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
             tier2CountdownJob?.cancel()
+            listeningJob?.cancel()
             activeJob?.cancel()
             broker.ttsEngine.stop()
             broker.embeddingQueue.setVoiceSessionActive(false)
@@ -368,6 +407,7 @@ fun SkyAssistantOverlayHost(
                         depth = 1,
                         shape = CircleShape,
                         cornerRadiusDp = 24.dp,
+                        contentAlignment = Alignment.Center,
                         onClick = {
                             if (screenContext.isNullOrBlank()) {
                                 screenContext = "Current Foreground Screen Hierarchy"
@@ -394,7 +434,9 @@ fun SkyAssistantOverlayHost(
                             Text(
                                 text = "Ask about this screen",
                                 style = MaterialTheme.typography.labelLarge,
-                                color = spec.primaryText
+                                color = spec.primaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -481,6 +523,7 @@ fun SkyAssistantOverlayHost(
                                                 text = "Cancel",
                                                 style = MaterialTheme.typography.labelLarge,
                                                 color = spec.errorText,
+                                                maxLines = 1,
                                                 modifier = Modifier.padding(vertical = 12.dp)
                                             )
                                         }
@@ -492,6 +535,7 @@ fun SkyAssistantOverlayHost(
                                             cornerRadiusDp = 24.dp,
                                             onClick = {
                                                 tier2CountdownJob?.cancel()
+                                                pendingTier2Call = null
                                                 scope.launch {
                                                     phase = AssistantOverlayPhase.EXECUTING_TASK
                                                     val outcome = broker.taskExecutor.executeToolCall(
@@ -502,6 +546,13 @@ fun SkyAssistantOverlayHost(
                                                         isGhostMode = false
                                                     )
                                                     taskOutcome = outcome
+                                                    broker.ttsEngine.speakImmediate(
+                                                        text = outcome.spokenSummary,
+                                                        speechRate = settings.ttsSpeechRate,
+                                                        pitch = settings.ttsPitch,
+                                                        enabled = settings.ttsEnabled
+                                                    )
+                                                    AudioVadRecorder.playEarcon(isWake = false)
                                                 }
                                             },
                                             modifier = Modifier
@@ -513,6 +564,7 @@ fun SkyAssistantOverlayHost(
                                                 text = "Run Now",
                                                 style = MaterialTheme.typography.labelLarge,
                                                 color = spec.onAccentText,
+                                                maxLines = 1,
                                                 modifier = Modifier.padding(vertical = 12.dp)
                                             )
                                         }
@@ -522,7 +574,7 @@ fun SkyAssistantOverlayHost(
                         }
                     }
 
-                    // 2. Executed Task Result Card (with Undo for reversible tools)
+                    // 2. Executed Task Result Card (with Undo + one-tap Permission Fix)
                     AnimatedVisibility(
                         visible = taskOutcome != null,
                         enter = fadeIn() + slideInVertically { it / 2 },
@@ -558,15 +610,16 @@ fun SkyAssistantOverlayHost(
                                         color = spec.accentText
                                     )
 
-                                    Row(
+                                    FlowRow(
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         if (outcome.isReversible && outcome.logId > 0L && undoStatusMessage == null) {
                                             NeuSurface(
                                                 depth = 1,
                                                 shape = CircleShape,
                                                 cornerRadiusDp = 20.dp,
+                                                contentAlignment = Alignment.Center,
                                                 onClick = {
                                                     scope.launch {
                                                         undoStatusMessage = broker.taskExecutor.undoExecutedTask(outcome.logId)
@@ -588,9 +641,57 @@ fun SkyAssistantOverlayHost(
                                                     Text(
                                                         text = "Undo",
                                                         style = MaterialTheme.typography.labelLarge,
-                                                        color = spec.accentText
+                                                        color = spec.accentText,
+                                                        maxLines = 1
                                                     )
                                                 }
+                                            }
+                                        }
+
+                                        outcome.missingPermissionFixAction?.let { fixAction ->
+                                            NeuSurface(
+                                                depth = 1,
+                                                accentFill = true,
+                                                shape = CircleShape,
+                                                cornerRadiusDp = 20.dp,
+                                                contentAlignment = Alignment.Center,
+                                                onClick = {
+                                                    val runtimePerm = when (fixAction) {
+                                                        "READ_CONTACTS" -> Manifest.permission.READ_CONTACTS
+                                                        "CALL_PHONE" -> Manifest.permission.CALL_PHONE
+                                                        "SEND_SMS" -> Manifest.permission.SEND_SMS
+                                                        "WRITE_CALENDAR" -> Manifest.permission.WRITE_CALENDAR
+                                                        else -> null
+                                                    }
+                                                    if (runtimePerm != null) {
+                                                        pendingPermFixAction = fixAction
+                                                        toolPermLauncher.launch(runtimePerm)
+                                                    } else {
+                                                        val settingsIntent = when (fixAction) {
+                                                            "WRITE_SETTINGS" -> Intent(
+                                                                Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                                                                Uri.parse("package:${context.packageName}")
+                                                            )
+                                                            "DND_POLICY" -> Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+                                                            else -> Intent(
+                                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                                Uri.parse("package:${context.packageName}")
+                                                            )
+                                                        }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                        try {
+                                                            context.startActivity(settingsIntent)
+                                                        } catch (_: Throwable) {
+                                                        }
+                                                    }
+                                                }
+                                            ) {
+                                                Text(
+                                                    text = "Grant Permission",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = spec.onAccentText,
+                                                    maxLines = 1,
+                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                                )
                                             }
                                         }
 
@@ -599,6 +700,7 @@ fun SkyAssistantOverlayHost(
                                                 depth = 1,
                                                 shape = CircleShape,
                                                 cornerRadiusDp = 20.dp,
+                                                contentAlignment = Alignment.Center,
                                                 onClick = {
                                                     broker.taskExecutor.launchShortcutAction(outcome.toolName)
                                                 }
@@ -617,7 +719,8 @@ fun SkyAssistantOverlayHost(
                                                     Text(
                                                         text = label,
                                                         style = MaterialTheme.typography.labelLarge,
-                                                        color = spec.primaryText
+                                                        color = spec.primaryText,
+                                                        maxLines = 1
                                                     )
                                                 }
                                             }
@@ -660,14 +763,16 @@ fun SkyAssistantOverlayHost(
                                     )
                                 }
 
-                                Row(
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     NeuSurface(
                                         depth = 1,
                                         shape = CircleShape,
                                         cornerRadiusDp = 20.dp,
+                                        contentAlignment = Alignment.Center,
                                         onClick = {
                                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                             cm?.setPrimaryClip(ClipData.newPlainText("Sky Reply", streamedReplyText))
@@ -684,7 +789,7 @@ fun SkyAssistantOverlayHost(
                                                 tint = spec.primaryText,
                                                 modifier = Modifier.size(16.dp)
                                             )
-                                            Text("Copy", style = MaterialTheme.typography.labelMedium, color = spec.primaryText)
+                                            Text("Copy", style = MaterialTheme.typography.labelMedium, color = spec.primaryText, maxLines = 1)
                                         }
                                     }
 
@@ -692,13 +797,20 @@ fun SkyAssistantOverlayHost(
                                         depth = 1,
                                         shape = CircleShape,
                                         cornerRadiusDp = 20.dp,
+                                        contentAlignment = Alignment.Center,
                                         onClick = {
-                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                                type = "text/plain"
-                                                putExtra(Intent.EXTRA_TEXT, streamedReplyText)
-                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            try {
+                                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_TEXT, streamedReplyText)
+                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                }
+                                                context.startActivity(
+                                                    Intent.createChooser(shareIntent, "Share Sky Reply")
+                                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                )
+                                            } catch (_: Throwable) {
                                             }
-                                            context.startActivity(Intent.createChooser(shareIntent, "Share Sky Reply").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                                         }
                                     ) {
                                         Row(
@@ -712,7 +824,7 @@ fun SkyAssistantOverlayHost(
                                                 tint = spec.primaryText,
                                                 modifier = Modifier.size(16.dp)
                                             )
-                                            Text("Share", style = MaterialTheme.typography.labelMedium, color = spec.primaryText)
+                                            Text("Share", style = MaterialTheme.typography.labelMedium, color = spec.primaryText, maxLines = 1)
                                         }
                                     }
 
@@ -720,6 +832,7 @@ fun SkyAssistantOverlayHost(
                                         depth = 1,
                                         shape = CircleShape,
                                         cornerRadiusDp = 20.dp,
+                                        contentAlignment = Alignment.Center,
                                         onClick = {
                                             scope.launch {
                                                 app.repository.addNote(
@@ -740,7 +853,7 @@ fun SkyAssistantOverlayHost(
                                                 tint = spec.primaryText,
                                                 modifier = Modifier.size(16.dp)
                                             )
-                                            Text("Save Note", style = MaterialTheme.typography.labelMedium, color = spec.primaryText)
+                                            Text("Save Note", style = MaterialTheme.typography.labelMedium, color = spec.primaryText, maxLines = 1)
                                         }
                                     }
 
@@ -749,12 +862,16 @@ fun SkyAssistantOverlayHost(
                                         accentFill = true,
                                         shape = CircleShape,
                                         cornerRadiusDp = 20.dp,
+                                        contentAlignment = Alignment.Center,
                                         onClick = {
-                                            val chatIntent = Intent(context, MainActivity::class.java).apply {
-                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                putExtra("initial_prompt", liveTranscript)
+                                            try {
+                                                val chatIntent = Intent(context, MainActivity::class.java).apply {
+                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    putExtra("initial_prompt", liveTranscript)
+                                                }
+                                                context.startActivity(chatIntent)
+                                            } catch (_: Throwable) {
                                             }
-                                            context.startActivity(chatIntent)
                                             onDismissOverlay()
                                         }
                                     ) {
@@ -762,6 +879,7 @@ fun SkyAssistantOverlayHost(
                                             text = "Continue",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = spec.onAccentText,
+                                            maxLines = 1,
                                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                                         )
                                     }
@@ -789,10 +907,10 @@ fun SkyAssistantOverlayHost(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = when (phase) {
-                                            AssistantOverlayPhase.LISTENING -> "Listening (16 kHz Whistle)…"
-                                            AssistantOverlayPhase.THINKING -> "Thinking (Needle 3)…"
+                                            AssistantOverlayPhase.LISTENING -> "Listening…"
+                                            AssistantOverlayPhase.THINKING -> "Thinking…"
                                             AssistantOverlayPhase.COUNTDOWN_TIER2 -> "Confirming Tier 2 Action…"
-                                            AssistantOverlayPhase.EXECUTING_TASK -> "Executed Instantly"
+                                            AssistantOverlayPhase.EXECUTING_TASK -> "Executed"
                                             AssistantOverlayPhase.STREAMING_REPLY -> "Sky Reply"
                                             else -> "Ready"
                                         },
@@ -803,7 +921,7 @@ fun SkyAssistantOverlayHost(
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
                                         text = liveTranscript.ifBlank {
-                                            "Say \"Set a timer for 5 minutes\", \"Turn on flashlight\", or ask anything…"
+                                            "Say \"Set a timer for 5 minutes\", \"Call Mom\", or ask anything…"
                                         },
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = spec.primaryText
@@ -834,14 +952,15 @@ fun SkyAssistantOverlayHost(
                                         shape = CircleShape,
                                         cornerRadiusDp = 24.dp,
                                         onClick = {
-                                            scope.launch {
-                                                phase = AssistantOverlayPhase.LISTENING
-                                                val pcm = AudioVadRecorder.recordWithVad(
-                                                    context = context,
-                                                    silenceEndpointMs = settings.vadSilenceMs,
-                                                    onRmsUpdate = { micRms = it }
-                                                )
-                                                submitQuery(queryText = "", pcmSamples = pcm)
+                                            showKeyboardInput = false
+                                            val micOk = ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.RECORD_AUDIO
+                                            ) == PackageManager.PERMISSION_GRANTED
+                                            if (micOk) {
+                                                startListening()
+                                            } else {
+                                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                             }
                                         },
                                         modifier = Modifier

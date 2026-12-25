@@ -8,6 +8,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import android.content.Context
 import kotlinx.coroutines.flow.Flow
 
@@ -93,6 +95,34 @@ interface SkyDao {
     @Query("DELETE FROM notes WHERE id = :noteId")
     suspend fun deleteNoteById(noteId: Long)
 
+    // --- Persistent Memories ---
+    @Query("SELECT * FROM memories ORDER BY isEnabled DESC, updatedAt DESC")
+    fun observeMemories(): Flow<List<MemoryEntity>>
+
+    @Query("SELECT * FROM memories ORDER BY isEnabled DESC, updatedAt DESC")
+    suspend fun getMemoriesSnapshot(): List<MemoryEntity>
+
+    @Query("SELECT * FROM memories WHERE isEnabled = 1 ORDER BY updatedAt DESC LIMIT 40")
+    suspend fun getEnabledMemoriesSnapshot(): List<MemoryEntity>
+
+    @Query("SELECT * FROM memories WHERE id = :memoryId LIMIT 1")
+    suspend fun getMemoryById(memoryId: Long): MemoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMemory(memory: MemoryEntity): Long
+
+    @Update
+    suspend fun updateMemory(memory: MemoryEntity)
+
+    @Query("DELETE FROM memories WHERE id = :memoryId")
+    suspend fun deleteMemoryById(memoryId: Long)
+
+    @Query("DELETE FROM memories")
+    suspend fun wipeAllMemories()
+
+    @Query("DELETE FROM embeddings WHERE sourceType = 'MEMORY'")
+    suspend fun deleteAllMemoryEmbeddings()
+
     // --- Task Execution History Logs ---
     @Query("SELECT * FROM task_execution_logs ORDER BY timestamp DESC LIMIT 200")
     fun observeTaskLogs(): Flow<List<TaskExecutionLogEntity>>
@@ -174,11 +204,12 @@ interface SkyDao {
         EmbeddingEntity::class,
         TodoItemEntity::class,
         NoteEntity::class,
+        MemoryEntity::class,
         TaskExecutionLogEntity::class,
         InstalledModelEntity::class,
         DownloadTaskEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class SkyDatabase : RoomDatabase() {
@@ -188,13 +219,35 @@ abstract class SkyDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: SkyDatabase? = null
 
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `memories` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `source` TEXT NOT NULL,
+                        `isEnabled` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): SkyDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     SkyDatabase::class.java,
                     "sky_assistant.db"
-                ).fallbackToDestructiveMigration().build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .fallbackToDestructiveMigrationOnDowngrade(true)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

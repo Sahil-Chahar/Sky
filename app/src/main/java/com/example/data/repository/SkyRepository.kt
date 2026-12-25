@@ -5,6 +5,7 @@ import com.example.data.local.ChatSessionEntity
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.local.EmbeddingEntity
 import com.example.data.local.InstalledModelEntity
+import com.example.data.local.MemoryEntity
 import com.example.data.local.ModelRoleSlot
 import com.example.data.local.NoteEntity
 import com.example.data.local.SkyDao
@@ -35,6 +36,7 @@ class SkyRepository(
     val sessionsFlow: Flow<List<ChatSessionEntity>> = dao.observeSessions()
     val todosFlow: Flow<List<TodoItemEntity>> = dao.observeTodos()
     val notesFlow: Flow<List<NoteEntity>> = dao.observeNotes()
+    val memoriesFlow: Flow<List<MemoryEntity>> = dao.observeMemories()
     val taskLogsFlow: Flow<List<TaskExecutionLogEntity>> = dao.observeTaskLogs()
     val installedModelsFlow: Flow<List<InstalledModelEntity>> = dao.observeInstalledModels()
     val downloadTasksFlow: Flow<List<DownloadTaskEntity>> = dao.observeDownloadTasks()
@@ -185,6 +187,62 @@ class SkyRepository(
         dao.deleteEmbeddingForSource("NOTE", noteId)
     }
 
+    // --- Persistent Memories ---
+    suspend fun getMemoriesSnapshot(): List<MemoryEntity> = dao.getMemoriesSnapshot()
+
+    suspend fun getEnabledMemoriesSnapshot(): List<MemoryEntity> = dao.getEnabledMemoriesSnapshot()
+
+    suspend fun getMemoryById(memoryId: Long): MemoryEntity? = dao.getMemoryById(memoryId)
+
+    suspend fun addMemory(
+        content: String,
+        category: String = "fact",
+        source: String = "manual"
+    ): Long {
+        val now = System.currentTimeMillis()
+        return dao.insertMemory(
+            MemoryEntity(
+                content = content.trim(),
+                category = category.ifBlank { "fact" },
+                source = source,
+                isEnabled = true,
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+    }
+
+    suspend fun updateMemory(memoryId: Long, content: String, category: String) {
+        val existing = dao.getMemoryById(memoryId) ?: return
+        dao.updateMemory(
+            existing.copy(
+                content = content.trim(),
+                category = category.ifBlank { existing.category },
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun setMemoryEnabled(memoryId: Long, enabled: Boolean) {
+        val existing = dao.getMemoryById(memoryId) ?: return
+        dao.updateMemory(
+            existing.copy(
+                isEnabled = enabled,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun deleteMemory(memoryId: Long) {
+        dao.deleteMemoryById(memoryId)
+        dao.deleteEmbeddingForSource("MEMORY", memoryId)
+    }
+
+    suspend fun clearAllMemories() {
+        dao.wipeAllMemories()
+        dao.deleteAllMemoryEmbeddings()
+    }
+
     // --- Task Execution Logs (Skipped in Ghost Mode) ---
     suspend fun recordTaskLog(
         log: TaskExecutionLogEntity,
@@ -247,6 +305,7 @@ class SkyRepository(
         dao.wipeAllSessions()
         dao.wipeAllTodos()
         dao.wipeAllNotes()
+        dao.wipeAllMemories()
         dao.clearTaskLogs()
         dao.wipeAllDownloadTasks()
         dao.wipeAllInstalledModels()

@@ -413,7 +413,26 @@ class HuggingFaceHubClient(
                 )
             )
         }
-        return out
+        val mainFiles = out.filterNot {
+            it.fileName.contains("mmproj", ignoreCase = true) ||
+                it.fileName.contains("imatrix", ignoreCase = true)
+        }.ifEmpty { out }
+
+        fun quantRank(q: String): Int = when (q.uppercase()) {
+            "Q4_K_M" -> 0
+            "Q4_K_S" -> 1
+            "IQ4_XS" -> 2
+            "Q4_0" -> 3
+            "Q5_K_M" -> 4
+            "Q5_K_S" -> 5
+            "Q6_K" -> 6
+            "Q8_0" -> 7
+            "CQ2 (CACTUS)", "CQ2", "CQ4" -> 0
+            "F16", "BF16" -> 20
+            else -> 10
+        }
+
+        return mainFiles.sortedWith(compareBy({ quantRank(it.quantization) }, { it.sizeBytes }))
     }
 
     companion object {

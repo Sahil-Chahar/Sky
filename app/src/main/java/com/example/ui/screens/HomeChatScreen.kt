@@ -1,9 +1,15 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -13,9 +19,12 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -35,9 +45,11 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
@@ -45,6 +57,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -53,9 +66,11 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -70,9 +85,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -80,10 +97,12 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.assistant.SkyAssistActivity
+import androidx.core.content.ContextCompat
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatSessionEntity
 import com.example.data.local.InstalledModelEntity
@@ -95,6 +114,7 @@ import com.example.ui.components.NeuSurface
 import com.example.ui.components.SkyEmblem
 import com.example.ui.theme.RobotoMonoFontFamily
 import com.example.ui.theme.SkyTheme
+import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.Locale
 
@@ -104,6 +124,7 @@ fun SkyNavigationDrawerContent(
     sessions: List<ChatSessionEntity>,
     activeSessionId: Long?,
     semanticResults: List<SemanticSearchResult>,
+    memoryCount: Int,
     onNavigate: (SkyDestination) -> Unit,
     onSelectSession: (Long) -> Unit,
     onNewChat: () -> Unit,
@@ -139,7 +160,7 @@ fun SkyNavigationDrawerContent(
         cornerRadiusDp = 28.dp,
         modifier = modifier
             .fillMaxHeight()
-            .widthIn(min = 290.dp, max = 330.dp)
+            .widthIn(min = 280.dp, max = 330.dp)
             .testTag("sky_navigation_drawer")
     ) {
         Column(
@@ -149,7 +170,6 @@ fun SkyNavigationDrawerContent(
                 .windowInsetsPadding(WindowInsets.navigationBars)
                 .padding(horizontal = 16.dp, vertical = 14.dp)
         ) {
-            // Drawer Header + New Chat button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -166,6 +186,7 @@ fun SkyNavigationDrawerContent(
                     depth = 1,
                     shape = CircleShape,
                     cornerRadiusDp = 20.dp,
+                    contentAlignment = Alignment.Center,
                     onClick = onNewChat,
                     modifier = Modifier.testTag("drawer_new_chat_button")
                 ) {
@@ -189,7 +210,6 @@ fun SkyNavigationDrawerContent(
                 }
             }
 
-            // Primary Navigation Rows (Chat, Tasks, Models, Settings, Sky Voice · Hands-free, About)
             DrawerNavRow(
                 icon = Icons.AutoMirrored.Rounded.Chat,
                 label = "Chat",
@@ -204,6 +224,14 @@ fun SkyNavigationDrawerContent(
                 selected = currentDestination == SkyDestination.TASKS,
                 tag = "drawer_nav_tasks",
                 onClick = { onNavigate(SkyDestination.TASKS) }
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            DrawerNavRow(
+                icon = Icons.Rounded.Psychology,
+                label = if (memoryCount > 0) "Memory ($memoryCount)" else "Memory",
+                selected = currentDestination == SkyDestination.MEMORY,
+                tag = "drawer_nav_memory",
+                onClick = { onNavigate(SkyDestination.MEMORY) }
             )
             Spacer(modifier = Modifier.height(6.dp))
             DrawerNavRow(
@@ -223,12 +251,12 @@ fun SkyNavigationDrawerContent(
             )
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Highlighted "Sky Voice · Hands-free" card with subtitle
             NeuSurface(
                 depth = 1,
                 accentFill = true,
                 shape = RoundedCornerShape(22.dp),
                 cornerRadiusDp = 22.dp,
+                contentAlignment = Alignment.CenterStart,
                 onClick = onLaunchVoiceOverlay,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -249,12 +277,16 @@ fun SkyNavigationDrawerContent(
                         Text(
                             text = "Sky Voice · Hands-free",
                             style = MaterialTheme.typography.titleMedium,
-                            color = spec.onAccentText
+                            color = spec.onAccentText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Long-press power · Whistle + Needle 3",
+                            text = "Voice overlay & quick tasks",
                             style = MaterialTheme.typography.labelMedium,
-                            color = spec.onAccentText.copy(alpha = 0.88f)
+                            color = spec.onAccentText.copy(alpha = 0.88f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -273,7 +305,6 @@ fun SkyNavigationDrawerContent(
             HorizontalDivider(thickness = 1.dp, color = spec.hairline)
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Semantic Search Input (`needle_embed`)
             NeuSurface(
                 depth = -1,
                 shape = CircleShape,
@@ -299,6 +330,7 @@ fun SkyNavigationDrawerContent(
                             searchQuery = it
                             onSemanticSearch(it)
                         },
+                        singleLine = true,
                         textStyle = MaterialTheme.typography.bodyMedium.copy(color = spec.primaryText),
                         cursorBrush = SolidColor(spec.accent),
                         modifier = Modifier
@@ -307,9 +339,11 @@ fun SkyNavigationDrawerContent(
                         decorationBox = { inner ->
                             if (searchQuery.isEmpty()) {
                                 Text(
-                                    text = "Semantic search (needle_embed)…",
+                                    text = "Search chats & memories…",
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = spec.mutedText
+                                    color = spec.mutedText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             inner()
@@ -462,7 +496,9 @@ private fun DrawerNavRow(
             Text(
                 text = label,
                 style = MaterialTheme.typography.titleMedium,
-                color = if (selected) spec.accentText else spec.primaryText
+                color = if (selected) spec.accentText else spec.primaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -543,6 +579,7 @@ private fun SessionHistoryRow(
  *    - Row beneath: round `+` button, active Reply model chip (tap to switch), Whistle dictation mic button,
  *      and primary round voice button on the right (morphs into Send when typing).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeChatScreen(
     messages: List<ChatMessageEntity>,
@@ -553,20 +590,30 @@ fun HomeChatScreen(
     streamingThink: String?,
     streamingTokensPerSec: Float,
     isReplyWarmingUp: Boolean,
+    isPrefillingDraft: Boolean,
+    prefillEnabled: Boolean,
     thermalBanner: String?,
+    chatNotice: String?,
+    pendingPermissionFix: String?,
     isDictating: Boolean,
     pendingTier2Countdown: PendingChatTier2Countdown?,
     setupWizardCompleted: Boolean,
     onOpenDrawer: () -> Unit,
     onToggleGhostMode: () -> Unit,
+    onTogglePrefill: () -> Unit,
+    onDraftChanged: (String) -> Unit,
     onSendMessage: (String) -> Unit,
     onStopStreaming: () -> Unit,
     onRegenerateLast: () -> Unit,
     onStartDictation: ((String) -> Unit) -> Unit,
+    onDictationNotice: (String) -> Unit,
+    onDismissNotice: () -> Unit,
+    onDismissPermissionFix: () -> Unit,
     onLaunchVoiceOverlay: () -> Unit,
     onSwitchActiveReplyModel: (InstalledModelEntity) -> Unit,
     onOpenModelHub: () -> Unit,
     onOpenSetupWizard: () -> Unit,
+    onOpenMemory: () -> Unit,
     onUndoTask: (Long, ChatMessageEntity) -> Unit,
     onConfirmTier2: () -> Unit,
     onCancelTier2: () -> Unit,
@@ -575,9 +622,11 @@ fun HomeChatScreen(
 ) {
     val context = LocalContext.current
     val spec = SkyTheme.spec
+    val scope = rememberCoroutineScope()
     var inputText by remember { mutableStateOf("") }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showModelPickerSheet by remember { mutableStateOf(false) }
+    var autoFollowBottom by remember { mutableStateOf(true) }
     val listState = rememberLazyListState()
 
     val replyModels = remember(installedModels) {
@@ -585,6 +634,28 @@ fun HomeChatScreen(
     }
     val activeReplyModel = remember(replyModels) {
         replyModels.firstOrNull { it.isActiveDefault } ?: replyModels.firstOrNull()
+    }
+
+    val micPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            onStartDictation { transcript ->
+                inputText = if (inputText.isBlank()) transcript else "$inputText $transcript"
+            }
+        } else {
+            onDictationNotice("Microphone permission is needed for voice dictation.")
+        }
+    }
+
+    val fixPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val allOk = results.values.all { it }
+        if (allOk) {
+            onDismissPermissionFix()
+            onDictationNotice("Permission granted — try your command again.")
+        }
     }
 
     val greetingLine = remember {
@@ -596,10 +667,58 @@ fun HomeChatScreen(
         }
     }
 
-    LaunchedEffect(messages.size, streamingContent) {
-        val total = messages.size + (if (isStreaming) 1 else 0)
-        if (total > 0) {
-            listState.animateScrollToItem(total - 1)
+    val totalItems = messages.size +
+        (if (pendingTier2Countdown != null) 1 else 0) +
+        (if (isStreaming) 1 else 0)
+
+    val isNearBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf true
+            val atLastItem = lastVisible.index >= (info.totalItemsCount - 1)
+            val bottomVisible = (lastVisible.offset + lastVisible.size) <=
+                (info.viewportEndOffset + 120)
+            atLastItem && bottomVisible
+        }
+    }
+
+    LaunchedEffect(listState.isScrollInProgress, isNearBottom) {
+        if (listState.isScrollInProgress && !isNearBottom) {
+            autoFollowBottom = false
+        } else if (isNearBottom) {
+            autoFollowBottom = true
+        }
+    }
+
+    LaunchedEffect(inputText, isStreaming, prefillEnabled) {
+        if (!isStreaming && prefillEnabled) {
+            onDraftChanged(inputText)
+        }
+    }
+
+    // Scroll cleanly to the exact bottom edge of the latest message / growing streaming bubble.
+    LaunchedEffect(totalItems) {
+        if (totalItems > 0) {
+            autoFollowBottom = true
+            val lastIdx = totalItems - 1
+            listState.scrollToItem(lastIdx, 100_000)
+        }
+    }
+
+    LaunchedEffect(streamingContent, streamingThink, isStreaming) {
+        if (isStreaming && autoFollowBottom && totalItems > 0) {
+            val lastIdx = totalItems - 1
+            val info = listState.layoutInfo
+            val lastItem = info.visibleItemsInfo.find { it.index == lastIdx }
+            if (lastItem != null) {
+                val viewportBottom = info.viewportEndOffset - info.afterContentPadding
+                val overflow = (lastItem.offset + lastItem.size) - viewportBottom
+                if (overflow > 0) {
+                    listState.scrollBy(overflow.toFloat())
+                }
+            } else {
+                listState.scrollToItem(lastIdx, 100_000)
+            }
         }
     }
 
@@ -611,12 +730,12 @@ fun HomeChatScreen(
             .windowInsetsPadding(WindowInsets.navigationBars)
             .imePadding()
     ) {
-        // Top App Bar: Hamburger top-left, Private Chat (Ghost) top-right
+        // Top App Bar: Hamburger top-left, Status/Setup pill centered, Ghost toggle top-right
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             NeuSurface(
@@ -636,54 +755,65 @@ fun HomeChatScreen(
                 )
             }
 
-            if (isGhostMode) {
-                NeuSurface(
-                    depth = -1,
-                    shape = CircleShape,
-                    cornerRadiusDp = 20.dp
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isGhostMode) {
+                    NeuSurface(
+                        depth = -1,
+                        shape = CircleShape,
+                        cornerRadiusDp = 20.dp,
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.VisibilityOff,
-                            contentDescription = null,
-                            tint = spec.accentText,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "Private Ghost Chat · Not Saved",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = spec.accentText
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.VisibilityOff,
+                                contentDescription = null,
+                                tint = spec.accentText,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Ghost Chat · Not Saved",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = spec.accentText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
-                }
-            } else if (!setupWizardCompleted) {
-                NeuSurface(
-                    depth = 1,
-                    shape = CircleShape,
-                    cornerRadiusDp = 20.dp,
-                    onClick = onOpenSetupWizard,
-                    modifier = Modifier.testTag("home_setup_wizard_pill")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                } else if (!setupWizardCompleted) {
+                    NeuSurface(
+                        depth = 1,
+                        shape = CircleShape,
+                        cornerRadiusDp = 20.dp,
+                        contentAlignment = Alignment.Center,
+                        onClick = onOpenSetupWizard,
+                        modifier = Modifier.testTag("home_setup_wizard_pill")
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = "Complete assistant setup",
-                            tint = spec.accentText,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "Assistant Setup",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = spec.accentText
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = "Complete assistant setup",
+                                tint = spec.accentText,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Assistant Setup",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = spec.accentText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -726,6 +856,133 @@ fun HomeChatScreen(
             }
         }
 
+        // Optional transient notice banner (undo result, dictation error, prefill toggled)
+        if (!chatNotice.isNullOrBlank()) {
+            NeuSurface(
+                depth = 1,
+                shape = RoundedCornerShape(16.dp),
+                cornerRadiusDp = 16.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = chatNotice,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = spec.accentText,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Dismiss notice",
+                        tint = spec.mutedText,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clickable { onDismissNotice() }
+                    )
+                }
+            }
+        }
+
+        // One-tap Permission Fix Banner (e.g. READ_CONTACTS for Calling / SMS)
+        if (!pendingPermissionFix.isNullOrBlank()) {
+            val actionLabel = when (pendingPermissionFix) {
+                "READ_CONTACTS" -> "Grant Contacts"
+                "CALL_PHONE" -> "Grant Phone"
+                "SEND_SMS" -> "Grant SMS"
+                "WRITE_CALENDAR" -> "Grant Calendar"
+                "WRITE_SETTINGS" -> "Allow Modify Settings"
+                "DND_POLICY" -> "Allow DND Access"
+                "ACCESSIBILITY" -> "Enable Accessibility"
+                else -> "Open Setup"
+            }
+            NeuSurface(
+                depth = 1,
+                shape = RoundedCornerShape(16.dp),
+                cornerRadiusDp = 16.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Missing permission for that action.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = spec.warningText,
+                        modifier = Modifier.weight(1f)
+                    )
+                    NeuSurface(
+                        depth = 1,
+                        accentFill = true,
+                        shape = CircleShape,
+                        cornerRadiusDp = 16.dp,
+                        contentAlignment = Alignment.Center,
+                        onClick = {
+                            when (pendingPermissionFix) {
+                                "READ_CONTACTS" -> fixPermLauncher.launch(arrayOf(Manifest.permission.READ_CONTACTS))
+                                "CALL_PHONE" -> fixPermLauncher.launch(arrayOf(Manifest.permission.CALL_PHONE))
+                                "SEND_SMS" -> fixPermLauncher.launch(arrayOf(Manifest.permission.SEND_SMS))
+                                "WRITE_CALENDAR" -> fixPermLauncher.launch(
+                                    arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR)
+                                )
+                                "WRITE_SETTINGS" -> try {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${context.packageName}"))
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                } catch (_: Throwable) {
+                                }
+                                "DND_POLICY" -> try {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                } catch (_: Throwable) {
+                                }
+                                "ACCESSIBILITY" -> try {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                } catch (_: Throwable) {
+                                }
+                                else -> onOpenSetupWizard()
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = actionLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = spec.onAccentText,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Dismiss",
+                        tint = spec.mutedText,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clickable { onDismissPermissionFix() }
+                    )
+                }
+            }
+        }
+
         // Center Area: Empty State OR Conversation Stream
         Box(
             modifier = Modifier
@@ -733,7 +990,6 @@ fun HomeChatScreen(
                 .fillMaxWidth()
         ) {
             if (messages.isEmpty() && !isStreaming && pendingTier2Countdown == null) {
-                // Reference UI B Empty State: Centered SkyEmblem + One-Line Greeting + One Button
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -753,6 +1009,7 @@ fun HomeChatScreen(
                         depth = 1,
                         shape = CircleShape,
                         cornerRadiusDp = 24.dp,
+                        contentAlignment = Alignment.Center,
                         onClick = onLaunchVoiceOverlay,
                         modifier = Modifier.testTag("empty_state_voice_button")
                     ) {
@@ -781,7 +1038,7 @@ fun HomeChatScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .testTag("chat_messages_list"),
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+                    contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     items(messages, key = { it.id }) { msg ->
@@ -794,7 +1051,6 @@ fun HomeChatScreen(
                         )
                     }
 
-                    // Active Tier 2 3-Second Cancelable Countdown inside Chat
                     if (pendingTier2Countdown != null) {
                         item(key = "chat_tier2_countdown") {
                             NeuSurface(
@@ -856,7 +1112,6 @@ fun HomeChatScreen(
                         }
                     }
 
-                    // Active Streaming Assistant Message
                     if (isStreaming) {
                         item(key = "streaming_bubble") {
                             StreamingAssistantBubble(
@@ -869,10 +1124,37 @@ fun HomeChatScreen(
                         }
                     }
                 }
+
+                // Floating Jump-to-Latest button when user scrolls up
+                if (!autoFollowBottom && totalItems > 0) {
+                    NeuSurface(
+                        depth = 2,
+                        shape = CircleShape,
+                        cornerRadiusDp = 22.dp,
+                        contentAlignment = Alignment.Center,
+                        onClick = {
+                            autoFollowBottom = true
+                            scope.launch {
+                                listState.scrollToItem(totalItems - 1, 100_000)
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 18.dp, bottom = 10.dp)
+                            .size(48.dp)
+                            .testTag("chat_scroll_to_bottom_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Jump to latest message",
+                            tint = spec.accentText
+                        )
+                    }
+                }
             }
         }
 
-        // Expandable Attach (+) or Model Switcher Sheets above the input card
+        // Expanded Attach (+) Quick Instructions Sheet (18 categorized items)
         AnimatedVisibility(
             visible = showAttachSheet,
             enter = fadeIn() + slideInVertically { it / 2 },
@@ -887,35 +1169,132 @@ fun HomeChatScreen(
                     .padding(horizontal = 18.dp, vertical = 6.dp)
             ) {
                 Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(
-                        text = "Quick Prompts & Context",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = spec.mutedText
-                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Quick Instructions (18)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = spec.mutedText
+                        )
+                        Text(
+                            text = "Open Memory →",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = spec.accentText,
+                            modifier = Modifier.clickable {
+                                showAttachSheet = false
+                                onOpenMemory()
+                            }
+                        )
+                    }
+
+                    Text(
+                        text = "Device & Instant Actions",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = spec.accentText
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         QuickPromptChip("Set timer 5m") {
                             showAttachSheet = false
                             onSendMessage("Set a timer for 5 minutes")
                         }
-                        QuickPromptChip("Turn on torch") {
+                        QuickPromptChip("Alarm 7:00 AM") {
+                            showAttachSheet = false
+                            onSendMessage("Set an alarm for 7:00 am")
+                        }
+                        QuickPromptChip("Torch ON") {
                             showAttachSheet = false
                             onSendMessage("Turn on the flashlight")
+                        }
+                        QuickPromptChip("Torch OFF") {
+                            showAttachSheet = false
+                            onSendMessage("Turn off the flashlight")
                         }
                         QuickPromptChip("Battery status") {
                             showAttachSheet = false
                             onSendMessage("What is my battery status")
+                        }
+                        QuickPromptChip("Current time") {
+                            showAttachSheet = false
+                            onSendMessage("What time is it")
+                        }
+                        QuickPromptChip("DND ON") {
+                            showAttachSheet = false
+                            onSendMessage("Turn on do not disturb")
+                        }
+                        QuickPromptChip("Volume 50%") {
+                            showAttachSheet = false
+                            onSendMessage("Set volume to 50 percent")
+                        }
+                        QuickPromptChip("Wi-Fi panel") {
+                            showAttachSheet = false
+                            onSendMessage("Toggle Wi-Fi")
+                        }
+                        QuickPromptChip("Bluetooth") {
+                            showAttachSheet = false
+                            onSendMessage("Open Bluetooth settings")
+                        }
+                    }
+
+                    Text(
+                        text = "Calls, Tasks & Memory",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = spec.accentText
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        QuickPromptChip("Call contact…") {
+                            showAttachSheet = false
+                            inputText = "Call "
+                        }
+                        QuickPromptChip("Send SMS…") {
+                            showAttachSheet = false
+                            inputText = "Text "
+                        }
+                        QuickPromptChip("My tasks") {
+                            showAttachSheet = false
+                            onSendMessage("List tasks")
+                        }
+                        QuickPromptChip("Add task…") {
+                            showAttachSheet = false
+                            inputText = "Add task "
+                        }
+                        QuickPromptChip("Take a note…") {
+                            showAttachSheet = false
+                            inputText = "Take a note: "
+                        }
+                        QuickPromptChip("Remember…") {
+                            showAttachSheet = false
+                            inputText = "Remember that "
+                        }
+                        QuickPromptChip("What do you remember?") {
+                            showAttachSheet = false
+                            onSendMessage("What do you remember about me")
+                        }
+                        QuickPromptChip("Explain simply…") {
+                            showAttachSheet = false
+                            inputText = "Explain simply: "
                         }
                     }
                 }
             }
         }
 
+        // Model Switcher Sheet
         AnimatedVisibility(
             visible = showModelPickerSheet,
             enter = fadeIn() + slideInVertically { it / 2 },
@@ -941,7 +1320,10 @@ fun HomeChatScreen(
                         Text(
                             text = "Active Reply GGUF Model",
                             style = MaterialTheme.typography.labelLarge,
-                            color = spec.mutedText
+                            color = spec.mutedText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
                         Text(
                             text = "Browse Hub →",
@@ -953,36 +1335,48 @@ fun HomeChatScreen(
                             }
                         )
                     }
-                    for (m in replyModels) {
-                        NeuSurface(
-                            depth = if (m.isActiveDefault) -1 else 1,
-                            useCachedShadowForList = true,
-                            shape = RoundedCornerShape(16.dp),
-                            cornerRadiusDp = 16.dp,
-                            onClick = {
-                                onSwitchActiveReplyModel(m)
-                                showModelPickerSheet = false
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                    if (replyModels.isEmpty()) {
+                        Text(
+                            text = "No chat model installed yet. Tap Browse Hub to download SmolLM2 360M or another GGUF.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = spec.mutedText
+                        )
+                    } else {
+                        for (m in replyModels) {
+                            NeuSurface(
+                                depth = if (m.isActiveDefault) -1 else 1,
+                                useCachedShadowForList = true,
+                                shape = RoundedCornerShape(16.dp),
+                                cornerRadiusDp = 16.dp,
+                                onClick = {
+                                    onSwitchActiveReplyModel(m)
+                                    showModelPickerSheet = false
+                                },
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(
-                                    text = m.displayName,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = if (m.isActiveDefault) spec.accentText else spec.primaryText,
-                                    fontWeight = if (m.isActiveDefault) FontWeight.SemiBold else FontWeight.Normal
-                                )
-                                Text(
-                                    text = m.quantization,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = spec.mutedText
-                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = m.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = if (m.isActiveDefault) spec.accentText else spec.primaryText,
+                                        fontWeight = if (m.isActiveDefault) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = m.quantization,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = spec.mutedText,
+                                        maxLines = 1
+                                    )
+                                }
                             }
                         }
                     }
@@ -990,7 +1384,7 @@ fun HomeChatScreen(
             }
         }
 
-        // Bottom Floating Input Card (`NeuSurface(depth = 2)`) — Reference UI B
+        // Bottom Floating Input Card
         NeuSurface(
             depth = 2,
             shape = RoundedCornerShape(28.dp),
@@ -1003,9 +1397,54 @@ fun HomeChatScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                // Live Prompt Pre-processing Toggle Strip
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .clickable { onTogglePrefill() }
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                            .testTag("home_live_prefill_toggle")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bolt,
+                            contentDescription = "Toggle live prompt pre-processing",
+                            tint = when {
+                                isPrefillingDraft -> spec.accent
+                                prefillEnabled -> spec.accentText
+                                else -> spec.mutedText
+                            },
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = when {
+                                isPrefillingDraft -> "Pre-processing draft…"
+                                prefillEnabled -> "Live prefill: ON"
+                                else -> "Live prefill: OFF"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (prefillEnabled) spec.accentText else spec.mutedText,
+                            maxLines = 1
+                        )
+                    }
+                    if (isStreaming && streamingTokensPerSec > 0f) {
+                        Text(
+                            text = String.format(Locale.US, "%.1f tok/s", streamingTokensPerSec),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = spec.accentText,
+                            maxLines = 1
+                        )
+                    }
+                }
+
                 // Inset text field
                 NeuSurface(
                     depth = -1,
@@ -1018,6 +1457,7 @@ fun HomeChatScreen(
                         onValueChange = { inputText = it },
                         textStyle = MaterialTheme.typography.bodyLarge.copy(color = spec.primaryText),
                         cursorBrush = SolidColor(spec.accent),
+                        maxLines = 5,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 14.dp)
@@ -1026,12 +1466,14 @@ fun HomeChatScreen(
                             if (inputText.isEmpty()) {
                                 Text(
                                     text = if (isDictating) {
-                                        "Listening via Whistle 16 kHz…"
+                                        "Listening…"
                                     } else {
                                         "Message Sky or type a device task…"
                                     },
                                     style = MaterialTheme.typography.bodyLarge,
-                                    color = spec.mutedText
+                                    color = spec.mutedText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             inner()
@@ -1039,152 +1481,145 @@ fun HomeChatScreen(
                     )
                 }
 
-                // Bottom Action Row: "+" button, active Reply model chip, Mic button, Voice <-> Send morph button
+                // Bottom Action Row: weighted left group prevents right Voice/Send button from ever squishing
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    NeuSurface(
+                        depth = if (showAttachSheet) -1 else 1,
+                        shape = CircleShape,
+                        cornerRadiusDp = 24.dp,
+                        onClick = {
+                            showAttachSheet = !showAttachSheet
+                            showModelPickerSheet = false
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("home_attach_plus_button"),
+                        contentAlignment = Alignment.Center
                     ) {
-                        // Round "+" button
-                        NeuSurface(
-                            depth = if (showAttachSheet) -1 else 1,
-                            shape = CircleShape,
-                            cornerRadiusDp = 24.dp,
-                            onClick = {
-                                showAttachSheet = !showAttachSheet
-                                showModelPickerSheet = false
-                            },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("home_attach_plus_button"),
-                            contentAlignment = Alignment.Center
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Open quick instructions sheet",
+                            tint = spec.primaryText
+                        )
+                    }
+
+                    NeuSurface(
+                        depth = if (showModelPickerSheet) -1 else 1,
+                        shape = CircleShape,
+                        cornerRadiusDp = 24.dp,
+                        contentAlignment = Alignment.Center,
+                        onClick = {
+                            showModelPickerSheet = !showModelPickerSheet
+                            showAttachSheet = false
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("home_active_model_chip")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Add,
-                                contentDescription = "Open quick prompts and context sheet",
-                                tint = spec.primaryText
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = spec.accentText,
+                                modifier = Modifier.size(16.dp)
                             )
-                        }
-
-                        // Active Reply Model Chip (tap to switch)
-                        NeuSurface(
-                            depth = if (showModelPickerSheet) -1 else 1,
-                            shape = CircleShape,
-                            cornerRadiusDp = 24.dp,
-                            onClick = {
-                                showModelPickerSheet = !showModelPickerSheet
-                                showAttachSheet = false
-                            },
-                            modifier = Modifier.testTag("home_active_model_chip")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.AutoAwesome,
-                                    contentDescription = null,
-                                    tint = spec.accentText,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = activeReplyModel?.displayName?.take(18) ?: "SmolLM2 360M",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = spec.primaryText,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                            Text(
+                                text = activeReplyModel?.displayName ?: "No model",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = spec.primaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        // Whistle Dictation Mic Button
-                        NeuSurface(
-                            depth = if (isDictating) -1 else 1,
-                            pressed = isDictating,
-                            shape = CircleShape,
-                            cornerRadiusDp = 24.dp,
-                            onClick = {
+                    NeuSurface(
+                        depth = if (isDictating) -1 else 1,
+                        pressed = isDictating,
+                        shape = CircleShape,
+                        cornerRadiusDp = 24.dp,
+                        onClick = {
+                            val hasMic = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (hasMic) {
                                 onStartDictation { transcript ->
-                                    inputText = if (inputText.isBlank()) {
-                                        transcript
-                                    } else {
-                                        "$inputText $transcript"
-                                    }
+                                    inputText = if (inputText.isBlank()) transcript else "$inputText $transcript"
                                 }
-                            },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("home_dictation_mic_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Mic,
-                                contentDescription = "Dictate with Whistle STT",
-                                tint = if (isDictating) spec.accentText else spec.primaryText
-                            )
-                        }
+                            } else {
+                                micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("home_dictation_mic_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = "Dictate with voice",
+                            tint = if (isDictating) spec.accentText else spec.primaryText
+                        )
+                    }
 
-                        // Primary Round Voice <-> Send Morph Button
-                        val hasTypedText = inputText.isNotBlank()
-                        NeuSurface(
-                            depth = 2,
-                            accentFill = true,
-                            shape = CircleShape,
-                            cornerRadiusDp = 24.dp,
-                            onClick = {
-                                if (isStreaming) {
-                                    onStopStreaming()
-                                } else if (hasTypedText) {
-                                    val toSend = inputText.trim()
-                                    inputText = ""
-                                    onSendMessage(toSend)
-                                } else {
-                                    onLaunchVoiceOverlay()
-                                }
+                    val hasTypedText = inputText.isNotBlank()
+                    NeuSurface(
+                        depth = 2,
+                        accentFill = true,
+                        shape = CircleShape,
+                        cornerRadiusDp = 24.dp,
+                        onClick = {
+                            if (isStreaming) {
+                                onStopStreaming()
+                            } else if (hasTypedText) {
+                                val toSend = inputText.trim()
+                                inputText = ""
+                                onSendMessage(toSend)
+                            } else {
+                                onLaunchVoiceOverlay()
+                            }
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("home_voice_or_send_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AnimatedContent(
+                            targetState = when {
+                                isStreaming -> "STOP"
+                                hasTypedText -> "SEND"
+                                else -> "VOICE"
                             },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("home_voice_or_send_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            AnimatedContent(
-                                targetState = when {
-                                    isStreaming -> "STOP"
-                                    hasTypedText -> "SEND"
-                                    else -> "VOICE"
-                                },
-                                transitionSpec = {
-                                    (fadeIn() + scaleIn(initialScale = 0.8f)) togetherWith fadeOut()
-                                },
-                                label = "voiceSendMorph"
-                            ) { mode ->
-                                when (mode) {
-                                    "STOP" -> Icon(
-                                        imageVector = Icons.Rounded.Stop,
-                                        contentDescription = "Stop generation",
-                                        tint = spec.onAccentText
-                                    )
-                                    "SEND" -> Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.Send,
-                                        contentDescription = "Send message",
-                                        tint = spec.onAccentText
-                                    )
-                                    else -> Icon(
-                                        imageVector = Icons.Rounded.GraphicEq,
-                                        contentDescription = "Start hands-free Sky Voice mode",
-                                        tint = spec.onAccentText
-                                    )
-                                }
+                            transitionSpec = {
+                                (fadeIn() + scaleIn(initialScale = 0.8f)) togetherWith fadeOut()
+                            },
+                            label = "voiceSendMorph"
+                        ) { mode ->
+                            when (mode) {
+                                "STOP" -> Icon(
+                                    imageVector = Icons.Rounded.Stop,
+                                    contentDescription = "Stop generation",
+                                    tint = spec.onAccentText
+                                )
+                                "SEND" -> Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = "Send message",
+                                    tint = spec.onAccentText
+                                )
+                                else -> Icon(
+                                    imageVector = Icons.Rounded.GraphicEq,
+                                    contentDescription = "Start hands-free Sky Voice mode",
+                                    tint = spec.onAccentText
+                                )
                             }
                         }
                     }
@@ -1201,12 +1636,14 @@ private fun QuickPromptChip(label: String, onClick: () -> Unit) {
         depth = 1,
         shape = CircleShape,
         cornerRadiusDp = 20.dp,
+        contentAlignment = Alignment.Center,
         onClick = onClick
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
             color = spec.primaryText,
+            maxLines = 1,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
         )
     }
@@ -1316,13 +1753,15 @@ private fun ChatMessageBubble(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (message.canUndo && !message.isUndone && (message.taskLogId ?: -1L) > 0L) {
+                        val logId = message.taskLogId
+                        if (message.canUndo && !message.isUndone && logId != null && logId > 0L) {
                             NeuSurface(
                                 depth = 1,
                                 useCachedShadowForList = true,
                                 shape = CircleShape,
                                 cornerRadiusDp = 18.dp,
-                                onClick = { onUndoTask(message.taskLogId!!) },
+                                contentAlignment = Alignment.Center,
+                                onClick = { onUndoTask(logId) },
                                 modifier = Modifier.testTag("chat_task_undo_${message.id}")
                             ) {
                                 Row(
@@ -1357,6 +1796,7 @@ private fun ChatMessageBubble(
                                 useCachedShadowForList = true,
                                 shape = CircleShape,
                                 cornerRadiusDp = 18.dp,
+                                contentAlignment = Alignment.Center,
                                 onClick = { message.toolName?.let(onLaunchShortcut) }
                             ) {
                                 Row(
@@ -1415,11 +1855,14 @@ private fun ChatMessageBubble(
                                 modifier = Modifier
                                     .size(18.dp)
                                     .clickable {
-                                        val intent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_TEXT, message.content)
+                                        try {
+                                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(Intent.EXTRA_TEXT, message.content)
+                                            }
+                                            context.startActivity(Intent.createChooser(intent, "Share"))
+                                        } catch (_: Throwable) {
                                         }
-                                        context.startActivity(Intent.createChooser(intent, "Share"))
                                     }
                             )
                             Icon(
@@ -1565,8 +2008,43 @@ private fun FormattedMarkdownMessage(
                     }
                 }
             } else if (segment.isNotBlank()) {
+                val codeBg = spec.lo.copy(alpha = 0.45f)
+                val annotated = remember(segment, codeBg) {
+                    buildAnnotatedString {
+                        val trimmed = segment.trim()
+                        var i = 0
+                        while (i < trimmed.length) {
+                            if (trimmed.startsWith("**", i)) {
+                                val end = trimmed.indexOf("**", i + 2)
+                                if (end > i + 2) {
+                                    pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
+                                    append(trimmed.substring(i + 2, end))
+                                    pop()
+                                    i = end + 2
+                                    continue
+                                }
+                            } else if (trimmed[i] == '`') {
+                                val end = trimmed.indexOf('`', i + 1)
+                                if (end > i + 1) {
+                                    pushStyle(
+                                        SpanStyle(
+                                            fontFamily = RobotoMonoFontFamily,
+                                            background = codeBg
+                                        )
+                                    )
+                                    append(trimmed.substring(i + 1, end))
+                                    pop()
+                                    i = end + 1
+                                    continue
+                                }
+                            }
+                            append(trimmed[i])
+                            i++
+                        }
+                    }
+                }
                 Text(
-                    text = segment.trim(),
+                    text = annotated,
                     style = MaterialTheme.typography.bodyLarge,
                     color = textColor
                 )

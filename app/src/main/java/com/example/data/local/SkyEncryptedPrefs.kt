@@ -34,8 +34,11 @@ data class SkySettingsState(
     val llmRepeatPenalty: Float = 1.1f,
     val llmMaxTokens: Int = 512,
     val llmContextSize: Int = 4096,
-    val llmThreads: Int = 4,
+    val llmThreads: Int = 0, // 0 = auto-detect performance cores
+    val llmFlashAttn: Boolean = true,
     val llmExperimentalGpu: Boolean = false,
+    val promptPrefillWhileTyping: Boolean = true,
+    val memoryEnabled: Boolean = true,
     val systemPrompt: String = "You are Sky, a calm, concise, privacy-first on-device AI assistant running locally on Android.",
     val hfOAuthClientId: String = "",
     val hasHfToken: Boolean = false,
@@ -184,7 +187,10 @@ class SkyEncryptedPrefs(context: Context) {
             .putInt("llm_max_tokens", updated.llmMaxTokens)
             .putInt("llm_ctx_size", updated.llmContextSize)
             .putInt("llm_threads", updated.llmThreads)
+            .putBoolean("llm_flash_attn", updated.llmFlashAttn)
             .putBoolean("llm_gpu", updated.llmExperimentalGpu)
+            .putBoolean("prefill_while_typing", updated.promptPrefillWhileTyping)
+            .putBoolean("memory_enabled", updated.memoryEnabled)
             .putString("system_prompt", updated.systemPrompt)
             .putString("hf_client_id", updated.hfOAuthClientId)
             .putBoolean("setup_completed", updated.setupWizardCompleted)
@@ -226,8 +232,11 @@ class SkyEncryptedPrefs(context: Context) {
             llmRepeatPenalty = prefs.getFloat("llm_repeat_pen", 1.1f),
             llmMaxTokens = prefs.getInt("llm_max_tokens", 512),
             llmContextSize = prefs.getInt("llm_ctx_size", 4096),
-            llmThreads = prefs.getInt("llm_threads", 4),
+            llmThreads = prefs.getInt("llm_threads", 0),
+            llmFlashAttn = prefs.getBoolean("llm_flash_attn", true),
             llmExperimentalGpu = prefs.getBoolean("llm_gpu", false),
+            promptPrefillWhileTyping = prefs.getBoolean("prefill_while_typing", true),
+            memoryEnabled = prefs.getBoolean("memory_enabled", true),
             systemPrompt = prefs.getString(
                 "system_prompt",
                 "You are Sky, a calm, concise, privacy-first on-device AI assistant running locally on Android."

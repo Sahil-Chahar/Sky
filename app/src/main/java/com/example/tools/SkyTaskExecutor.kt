@@ -1,5 +1,6 @@
 package com.example.tools
 
+import android.Manifest
 import android.app.NotificationManager
 import android.content.ContentUris
 import android.content.ContentValues
@@ -7,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
@@ -18,6 +20,7 @@ import android.provider.ContactsContract
 import android.provider.Settings
 import android.telephony.SmsManager
 import android.view.KeyEvent
+import androidx.core.content.ContextCompat
 import com.example.assistant.SkyAccessibilityService
 import com.example.data.local.TaskExecutionLogEntity
 import com.example.data.repository.SkyRepository
@@ -44,14 +47,15 @@ data class TaskExecutionOutcome(
  * Records every execution in Room (`TaskExecutionLogEntity`, skipped in Ghost Mode)
  * and provides real Undo restoration for all reversible tools:
  *  - `volume`, `brightness`, `do_not_disturb`, `flashlight`, `add_task`, `complete_task`,
- *    `take_note`, `create_calendar_event`.
+ *    `take_note`, `create_calendar_event`, `remember_fact`, `forget_memory`.
  * Non-reversible tools (`set_alarm`, `set_timer`, `open_app`, `navigate_to`, `web_search`)
  * never claim Undo and instead offer contextual quick-open shortcuts where helpful.
  */
 class SkyTaskExecutor(
     private val context: Context,
     private val repository: SkyRepository,
-    private val onNoteCreatedForEmbedding: ((noteId: Long, body: String) -> Unit)? = null
+    private val onNoteCreatedForEmbedding: ((noteId: Long, body: String) -> Unit)? = null,
+    private val onMemoryCreatedForEmbedding: ((memoryId: Long, content: String) -> Unit)? = null
 ) {
     private var currentTorchState: Boolean = false
 
@@ -87,6 +91,9 @@ class SkyTaskExecutor(
             "take_note" -> runTakeNote(call.arguments, isGhostMode)
             "battery_status" -> runBatteryStatus()
             "current_time" -> runCurrentTime()
+            "remember_fact" -> runRememberFact(call.arguments, isGhostMode)
+            "recall_memory" -> runRecallMemory(call.arguments)
+            "forget_memory" -> runForgetMemory(call.arguments)
             else -> TaskExecutionOutcome(
                 toolName = call.toolName,
                 title = toolDef?.title ?: call.toolName,
@@ -205,6 +212,24 @@ class SkyTaskExecutor(
                     "Removed calendar event."
                 }
 
+                "remember_fact" -> {
+                    val memoryId = json.optLong("memoryId", -1L)
+                    if (memoryId > 0L) repository.deleteMemory(memoryId)
+                    repository.markTaskLogUndone(logId)
+                    "Removed saved memory."
+                }
+
+                "forget_memory" -> {
+                    val content = json.optString("content", "")
+                    val category = json.optString("category", "fact")
+                    if (content.isNotBlank()) {
+                        val restoredId = repository.addMemory(content, category, source = "manual")
+                        if (restoredId > 0L) onMemoryCreatedForEmbedding?.invoke(restoredId, content)
+                    }
+                    repository.markTaskLogUndone(logId)
+                    "Restored forgotten memory."
+                }
+
                 else -> "Undo is not supported for ${log.toolName}."
             }
         } catch (e: Throwable) {
@@ -304,11 +329,12 @@ class SkyTaskExecutor(
         val endMillis = startMillis + durationMins * 60_000L
 
         return try {
+            val calendarId = findPrimaryCalendarId() ?: 1L
             val values = ContentValues().apply {
                 put(CalendarContract.Events.DTSTART, startMillis)
                 put(CalendarContract.Events.DTEND, endMillis)
                 put(CalendarContract.Events.TITLE, title)
-                put(CalendarContract.Events.CALENDAR_ID, 1L)
+                put(CalendarContract.Events.CALENDAR_ID, calendarId)
                 put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().id)
             }
             val uri = context.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
@@ -399,12 +425,19 @@ class SkyTaskExecutor(
         }
     }
 
+    private fun normalizePhoneNumber(raw: String): String {
+        return raw.trim()
+            .replace(Regex("[\\u00A0\\u2007\\u202F\\u2000-\\u200A]"), " ")
+            .replace(Regex("[\\u2010-\\u2015\\u2212]"), "-")
+            .trim()
+    }
+
     /**
      * Only plain phone numbers may be dialed / texted. Rejects USSD / MMI codes ("*#06#", "*21*..#"),
      * premium short codes and free text that was never resolved to a contact.
      */
     private fun isSafeDialTarget(number: String): Boolean {
-        val n = number.trim()
+        val n = normalizePhoneNumber(number)
         if (n.isEmpty() || n.contains('*') || n.contains('#')) return false
         if (!n.all { it.isDigit() || it == '+' || it == '-' || it == ' ' || it == '(' || it == ')' }) return false
         val digits = n.count { it.isDigit() }
@@ -412,28 +445,88 @@ class SkyTaskExecutor(
         return digits in 7..15 || (n.startsWith("+") && digits in 5..15)
     }
 
-    private fun unresolvedRecipientOutcome(toolName: String, recipient: String): TaskExecutionOutcome =
-        TaskExecutionOutcome(
-            toolName = toolName,
-            title = "Contact not found · $recipient",
-            spokenSummary = "I couldn't find a valid phone number for \"$recipient\". " +
-                "Say the full number or add the contact first.",
-            executionPathUsed = "Number validation (blocked)",
-            isReversible = false
-        )
+    private fun hasReadContactsPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private sealed class ContactLookupResult {
+        data class Found(val displayName: String, val phoneNumber: String) : ContactLookupResult()
+        data class Ambiguous(val candidates: List<String>) : ContactLookupResult()
+        data object MissingPermission : ContactLookupResult()
+        data object NotFound : ContactLookupResult()
+    }
+
+    private fun resolveRecipientOutcome(toolName: String, recipient: String): Pair<Pair<String, String>?, TaskExecutionOutcome?> {
+        val normalizedRaw = normalizePhoneNumber(recipient)
+        if (isSafeDialTarget(normalizedRaw)) {
+            return (recipient to normalizedRaw) to null
+        }
+        return when (val lookup = resolveContactMatch(recipient)) {
+            is ContactLookupResult.Found -> (lookup.displayName to normalizePhoneNumber(lookup.phoneNumber)) to null
+            ContactLookupResult.MissingPermission -> null to TaskExecutionOutcome(
+                toolName = toolName,
+                title = "Contacts Permission Required",
+                spokenSummary = "I need Contacts permission to look up \"$recipient\". Tap Grant Contacts below, or enter the phone number directly.",
+                executionPathUsed = "Permission Check (READ_CONTACTS denied)",
+                isReversible = false,
+                missingPermissionFixAction = "READ_CONTACTS"
+            )
+            is ContactLookupResult.Ambiguous -> null to TaskExecutionOutcome(
+                toolName = toolName,
+                title = "Multiple Matches · $recipient",
+                spokenSummary = "Found multiple contacts matching \"$recipient\": ${lookup.candidates.joinToString(", ")}. Please use the full name.",
+                executionPathUsed = "Contacts Lookup (ambiguous)",
+                isReversible = false
+            )
+            ContactLookupResult.NotFound -> null to TaskExecutionOutcome(
+                toolName = toolName,
+                title = "Contact not found · $recipient",
+                spokenSummary = "I couldn't find a saved contact with a phone number matching \"$recipient\". Check the spelling or enter the number directly.",
+                executionPathUsed = "Contacts Lookup (no match)",
+                isReversible = false
+            )
+        }
+    }
 
     private fun runPlaceCall(args: Map<String, String>): TaskExecutionOutcome {
         val recipient = args["recipient"]?.trim() ?: ""
-        val number = resolveContactPhoneNumber(recipient) ?: recipient
-        if (!isSafeDialTarget(number)) return unresolvedRecipientOutcome("place_call", recipient)
+        if (recipient.isBlank()) {
+            return TaskExecutionOutcome(
+                toolName = "place_call",
+                title = "Missing recipient",
+                spokenSummary = "Who would you like to call?",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
+        }
+        val (resolved, errorOutcome) = resolveRecipientOutcome("place_call", recipient)
+        if (errorOutcome != null || resolved == null) {
+            return errorOutcome ?: TaskExecutionOutcome(
+                toolName = "place_call",
+                title = "Contact not found",
+                spokenSummary = "I couldn't find a contact matching \"$recipient\".",
+                executionPathUsed = "Contacts Lookup",
+                isReversible = false
+            )
+        }
+        val (label, number) = resolved
+        if (!isSafeDialTarget(number)) {
+            return TaskExecutionOutcome(
+                toolName = "place_call",
+                title = "Invalid number · $label",
+                spokenSummary = "The saved number for \"$label\" cannot be dialed automatically.",
+                executionPathUsed = "Number validation (blocked)",
+                isReversible = false
+            )
+        }
         return try {
             val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(number)}"))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(callIntent)
             TaskExecutionOutcome(
                 toolName = "place_call",
-                title = "Calling $recipient",
-                spokenSummary = "Calling $recipient now.",
+                title = "Calling $label",
+                spokenSummary = "Calling $label ($number) now.",
                 executionPathUsed = "Intent.ACTION_CALL",
                 isReversible = false
             )
@@ -446,11 +539,19 @@ class SkyTaskExecutor(
             }
             TaskExecutionOutcome(
                 toolName = "place_call",
-                title = "Dialing $recipient",
-                spokenSummary = "Opened dialer for $recipient.",
+                title = "Dialing $label",
+                spokenSummary = "Opened dialer for $label ($number). Grant Phone permission for direct calling.",
                 executionPathUsed = "Intent.ACTION_DIAL Fallback",
                 isReversible = false,
                 missingPermissionFixAction = "CALL_PHONE"
+            )
+        } catch (t: Throwable) {
+            TaskExecutionOutcome(
+                toolName = "place_call",
+                title = "Unable to place call",
+                spokenSummary = "Could not open phone dialer for $label: ${t.message ?: "no dialer available"}.",
+                executionPathUsed = "Intent.ACTION_CALL (failed)",
+                isReversible = false
             )
         }
     }
@@ -458,8 +559,15 @@ class SkyTaskExecutor(
     private fun runSendSms(args: Map<String, String>): TaskExecutionOutcome {
         val recipient = args["recipient"]?.trim() ?: ""
         val body = args["message"]?.trim() ?: ""
-        val number = resolveContactPhoneNumber(recipient) ?: recipient
-        if (!isSafeDialTarget(number)) return unresolvedRecipientOutcome("send_sms", recipient)
+        if (recipient.isBlank()) {
+            return TaskExecutionOutcome(
+                toolName = "send_sms",
+                title = "Missing recipient",
+                spokenSummary = "Who would you like to text?",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
+        }
         if (body.isBlank()) {
             return TaskExecutionOutcome(
                 toolName = "send_sms",
@@ -469,9 +577,32 @@ class SkyTaskExecutor(
                 isReversible = false
             )
         }
+        val (resolved, errorOutcome) = resolveRecipientOutcome("send_sms", recipient)
+        if (errorOutcome != null || resolved == null) {
+            return errorOutcome ?: TaskExecutionOutcome(
+                toolName = "send_sms",
+                title = "Contact not found",
+                spokenSummary = "I couldn't find a contact matching \"$recipient\".",
+                executionPathUsed = "Contacts Lookup",
+                isReversible = false
+            )
+        }
+        val (label, number) = resolved
+        if (!isSafeDialTarget(number)) {
+            return TaskExecutionOutcome(
+                toolName = "send_sms",
+                title = "Invalid number · $label",
+                spokenSummary = "The saved number for \"$label\" cannot receive automated SMS.",
+                executionPathUsed = "Number validation (blocked)",
+                isReversible = false
+            )
+        }
         return try {
-            val smsManager = context.getSystemService(SmsManager::class.java)
-                ?: @Suppress("DEPRECATION") SmsManager.getDefault()
+            val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                context.getSystemService(SmsManager::class.java)
+            } else {
+                null
+            } ?: @Suppress("DEPRECATION") SmsManager.getDefault()
             val parts = smsManager.divideMessage(body)
             if (parts.size > 1) {
                 smsManager.sendMultipartTextMessage(number, null, parts, null, null)
@@ -480,8 +611,8 @@ class SkyTaskExecutor(
             }
             TaskExecutionOutcome(
                 toolName = "send_sms",
-                title = "Sent SMS to $recipient",
-                spokenSummary = "Sent text to $recipient: \"$body\".",
+                title = "Sent SMS to $label",
+                spokenSummary = "Sent text to $label: \"$body\".",
                 executionPathUsed = "SmsManager.sendTextMessage",
                 isReversible = false
             )
@@ -495,8 +626,8 @@ class SkyTaskExecutor(
             }
             TaskExecutionOutcome(
                 toolName = "send_sms",
-                title = "SMS · $recipient",
-                spokenSummary = "Prepared SMS to $recipient.",
+                title = "SMS · $label",
+                spokenSummary = "Prepared SMS to $label.",
                 executionPathUsed = "Intent.ACTION_SENDTO Fallback",
                 isReversible = false,
                 missingPermissionFixAction = "SEND_SMS"
@@ -520,20 +651,27 @@ class SkyTaskExecutor(
             spokenSummary = if (ok) {
                 "Turned flashlight ${if (target) "on" else "off"}."
             } else {
-                "Toggled flashlight state to ${if (target) "on" else "off"}."
+                "Could not toggle flashlight on this device."
             },
             executionPathUsed = "CameraManager.setTorchMode",
-            isReversible = true,
-            undoPayloadJson = undoJson
+            isReversible = ok,
+            undoPayloadJson = if (ok) undoJson else null
         )
     }
 
     private fun setTorchInternal(enabled: Boolean): Boolean {
-        currentTorchState = enabled
         return try {
             val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return false
-            val camId = cm.cameraIdList.firstOrNull() ?: return false
-            cm.setTorchMode(camId, enabled)
+            val ids = cm.cameraIdList
+            val backWithFlash = ids.firstOrNull { id ->
+                val chars = cm.getCameraCharacteristics(id)
+                chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
+                    chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            } ?: ids.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return false
+            cm.setTorchMode(backWithFlash, enabled)
+            currentTorchState = enabled
             true
         } catch (_: Throwable) {
             false
@@ -904,25 +1042,266 @@ class SkyTaskExecutor(
         )
     }
 
-    private fun resolveContactPhoneNumber(nameOrNumber: String): String? {
-        if (nameOrNumber.any { it.isDigit() }) return nameOrNumber
-        return try {
-            val uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
-            val proj = arrayOf(
-                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                ContactsContract.CommonDataKinds.Phone.NUMBER
+    private suspend fun runRememberFact(
+        args: Map<String, String>,
+        isGhostMode: Boolean
+    ): TaskExecutionOutcome {
+        val content = args["content"]?.trim() ?: ""
+        val category = args["category"]?.trim()?.ifBlank { "fact" } ?: "fact"
+        if (content.isBlank()) {
+            return TaskExecutionOutcome(
+                toolName = "remember_fact",
+                title = "Empty Memory",
+                spokenSummary = "What would you like me to remember?",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
             )
-            val sel = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?"
-            val args = arrayOf("%$nameOrNumber%")
-            context.contentResolver.query(uri, proj, sel, args, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    cursor.getString(1)
-                } else {
-                    null
-                }
+        }
+        if (isGhostMode) {
+            return TaskExecutionOutcome(
+                toolName = "remember_fact",
+                title = "Ghost Mode Active",
+                spokenSummary = "Ghost Mode is on — I didn't save that memory.",
+                executionPathUsed = "Ghost Mode Privacy Gate",
+                isReversible = false
+            )
+        }
+        val id = repository.addMemory(content = content, category = category, source = "assistant")
+        if (id > 0L) {
+            onMemoryCreatedForEmbedding?.invoke(id, content)
+        }
+        val undoJson = JSONObject().put("memoryId", id).toString()
+        return TaskExecutionOutcome(
+            toolName = "remember_fact",
+            title = "Saved to Memory (${category.replaceFirstChar { it.uppercase() }})",
+            spokenSummary = "I'll remember that: \"$content\".",
+            executionPathUsed = "Room MemoryEntity + needle_embed",
+            isReversible = id > 0L,
+            undoPayloadJson = if (id > 0L) undoJson else null
+        )
+    }
+
+    private suspend fun runRecallMemory(args: Map<String, String>): TaskExecutionOutcome {
+        val filter = args["query"]?.trim()?.lowercase() ?: ""
+        val all = repository.getMemoriesSnapshot().filter { it.isEnabled }
+        val matches = if (filter.isBlank()) all else all.filter {
+            it.content.lowercase().contains(filter) || it.category.lowercase().contains(filter)
+        }
+        val summary = if (matches.isEmpty()) {
+            "I don't have any saved memories yet. Say \"Remember that...\" or open Memory in the menu."
+        } else {
+            val bullets = matches.take(8).joinToString("\n") { "• ${it.content}" }
+            "Here's what I remember (${matches.size}):\n$bullets"
+        }
+        return TaskExecutionOutcome(
+            toolName = "recall_memory",
+            title = "Saved Memories (${matches.size})",
+            spokenSummary = summary,
+            executionPathUsed = "Room MemoryEntity Query",
+            isReversible = false
+        )
+    }
+
+    private suspend fun runForgetMemory(args: Map<String, String>): TaskExecutionOutcome {
+        val target = args["query"]?.trim() ?: ""
+        if (target.isBlank()) {
+            return TaskExecutionOutcome(
+                toolName = "forget_memory",
+                title = "Forget Memory",
+                spokenSummary = "Tell me which memory you want me to forget.",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
+        }
+        val all = repository.getMemoriesSnapshot()
+        val match = all.firstOrNull { it.content.contains(target, ignoreCase = true) }
+            ?: run {
+                val tokens = target.lowercase().split(Regex("\\s+")).filter { it.length >= 3 }
+                all.firstOrNull { m -> tokens.isNotEmpty() && tokens.all { m.content.lowercase().contains(it) } }
+            }
+        return if (match != null) {
+            repository.deleteMemory(match.id)
+            val undoJson = JSONObject()
+                .put("content", match.content)
+                .put("category", match.category)
+                .toString()
+            TaskExecutionOutcome(
+                toolName = "forget_memory",
+                title = "Forgot Memory",
+                spokenSummary = "Forgot: \"${match.content}\".",
+                executionPathUsed = "Room MemoryEntity Delete",
+                isReversible = true,
+                undoPayloadJson = undoJson
+            )
+        } else {
+            TaskExecutionOutcome(
+                toolName = "forget_memory",
+                title = "Memory Not Found",
+                spokenSummary = "I couldn't find a saved memory matching \"$target\".",
+                executionPathUsed = "Room MemoryEntity Lookup",
+                isReversible = false
+            )
+        }
+    }
+
+    private fun findPrimaryCalendarId(): Long? {
+        return try {
+            val proj = arrayOf(
+                CalendarContract.Calendars._ID,
+                CalendarContract.Calendars.IS_PRIMARY,
+                CalendarContract.Calendars.VISIBLE
+            )
+            val sel = "${CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL} >= ?"
+            val args = arrayOf(CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR.toString())
+            context.contentResolver.query(
+                CalendarContract.Calendars.CONTENT_URI,
+                proj,
+                sel,
+                args,
+                "${CalendarContract.Calendars.IS_PRIMARY} DESC, ${CalendarContract.Calendars.VISIBLE} DESC"
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(0) else null
             }
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    private fun resolveContactMatch(nameQuery: String): ContactLookupResult {
+        if (!hasReadContactsPermission()) {
+            return ContactLookupResult.MissingPermission
+        }
+        val cleanedQuery = nameQuery.trim()
+            .trimEnd('.', '!', '?', ',', ';')
+            .replace(Regex("""^(?:to|my|the)\s+""", RegexOption.IGNORE_CASE), "")
+            .trim()
+        if (cleanedQuery.isBlank()) return ContactLookupResult.NotFound
+
+        val lowerQuery = cleanedQuery.lowercase(Locale.getDefault())
+        val compactQuery = lowerQuery.replace(Regex("[^\\p{L}\\p{N}]"), "")
+        val queryTokens = lowerQuery.split(Regex("\\s+")).filter { it.isNotBlank() }
+
+        data class ScoredContact(val score: Int, val isPrimary: Int, val isMobile: Int, val name: String, val number: String)
+
+        val candidates = mutableListOf<ScoredContact>()
+
+        fun scoreName(displayName: String): Int {
+            val lowerName = displayName.trim().lowercase(Locale.getDefault())
+            if (lowerName.isEmpty()) return 0
+            val compactName = lowerName.replace(Regex("[^\\p{L}\\p{N}]"), "")
+            val nameWords = lowerName.split(Regex("\\s+")).filter { it.isNotBlank() }
+            return when {
+                lowerName == lowerQuery -> 100
+                compactQuery.isNotEmpty() && compactName == compactQuery -> 95
+                lowerName.startsWith(lowerQuery) -> 85
+                nameWords.any { it == lowerQuery } -> 78
+                queryTokens.size > 1 && queryTokens.all { tok -> nameWords.any { it.startsWith(tok) || it == tok } } -> 72
+                lowerName.contains(lowerQuery) -> 60
+                compactQuery.length >= 2 && compactName.contains(compactQuery) -> 55
+                queryTokens.size > 1 && queryTokens.all { tok -> lowerName.contains(tok) } -> 50
+                else -> 0
+            }
+        }
+
+        // Strategy 1: Query Phone.CONTENT_URI across all contacts with ranked case-insensitive matching.
+        try {
+            val proj = arrayOf(
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY,
+                ContactsContract.CommonDataKinds.Phone.NUMBER,
+                ContactsContract.CommonDataKinds.Phone.TYPE,
+                ContactsContract.CommonDataKinds.Phone.IS_PRIMARY,
+                ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY
+            )
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                proj,
+                null,
+                null,
+                "${ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY} DESC, ${ContactsContract.CommonDataKinds.Phone.IS_PRIMARY} DESC"
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(0)?.trim() ?: continue
+                    val rawNum = cursor.getString(1)?.trim() ?: continue
+                    val normNum = normalizePhoneNumber(rawNum)
+                    if (normNum.isEmpty()) continue
+                    val score = scoreName(name)
+                    if (score > 0) {
+                        val type = cursor.getInt(2)
+                        val isPrimary = cursor.getInt(3) + cursor.getInt(4) * 2
+                        val isMobile = if (type == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE) 1 else 0
+                        candidates.add(ScoredContact(score, isPrimary, isMobile, name, normNum))
+                    }
+                }
+            }
+        } catch (_: SecurityException) {
+            return ContactLookupResult.MissingPermission
+        } catch (_: Throwable) {
+        }
+
+        // Strategy 2: Fallback to CONTENT_FILTER_URI (catches nicknames, phonetic names, email handles).
+        if (candidates.isEmpty()) {
+            try {
+                val filterUri = Uri.withAppendedPath(
+                    ContactsContract.Contacts.CONTENT_FILTER_URI,
+                    Uri.encode(cleanedQuery)
+                )
+                context.contentResolver.query(
+                    filterUri,
+                    arrayOf(ContactsContract.Contacts._ID, ContactsContract.Contacts.DISPLAY_NAME_PRIMARY),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val contactId = cursor.getString(0) ?: continue
+                        val displayName = cursor.getString(1)?.trim() ?: cleanedQuery
+                        context.contentResolver.query(
+                            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                            arrayOf(
+                                ContactsContract.CommonDataKinds.Phone.NUMBER,
+                                ContactsContract.CommonDataKinds.Phone.TYPE,
+                                ContactsContract.CommonDataKinds.Phone.IS_PRIMARY,
+                                ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY
+                            ),
+                            "${ContactsContract.CommonDataKinds.Phone.CONTACT_ID} = ?",
+                            arrayOf(contactId),
+                            "${ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY} DESC, ${ContactsContract.CommonDataKinds.Phone.IS_PRIMARY} DESC"
+                        )?.use { pc ->
+                            while (pc.moveToNext()) {
+                                val rawNum = pc.getString(0)?.trim() ?: continue
+                                val normNum = normalizePhoneNumber(rawNum)
+                                if (normNum.isEmpty()) continue
+                                val type = pc.getInt(1)
+                                val isPrimary = pc.getInt(2) + pc.getInt(3) * 2
+                                val isMobile = if (type == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE) 1 else 0
+                                candidates.add(ScoredContact(maxOf(scoreName(displayName), 45), isPrimary, isMobile, displayName, normNum))
+                            }
+                        }
+                    }
+                }
+            } catch (_: SecurityException) {
+                return ContactLookupResult.MissingPermission
+            } catch (_: Throwable) {
+            }
+        }
+
+        if (candidates.isEmpty()) return ContactLookupResult.NotFound
+
+        val ranked = candidates.sortedWith(
+            compareByDescending<ScoredContact> { it.score }
+                .thenByDescending { it.isPrimary }
+                .thenByDescending { it.isMobile }
+        )
+        val best = ranked.first()
+        val distinctTopNames = ranked
+            .filter { it.score == best.score }
+            .map { it.name }
+            .distinctBy { it.lowercase(Locale.getDefault()) }
+
+        return if (best.score < 95 && distinctTopNames.size > 1) {
+            ContactLookupResult.Ambiguous(distinctTopNames.take(4))
+        } else {
+            ContactLookupResult.Found(best.name, best.number)
         }
     }
 }
