@@ -48,7 +48,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.NoteEntity
 import com.example.data.local.TaskExecutionLogEntity
@@ -102,7 +104,7 @@ fun TasksScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             NeuSurface(
@@ -121,9 +123,13 @@ fun TasksScreen(
             }
 
             Text(
-                text = "Tasks & Execution Log",
+                text = "Tasks & Log",
                 style = MaterialTheme.typography.titleLarge,
-                color = spec.primaryText
+                color = spec.primaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.weight(1f)
             )
 
             NeuSurface(
@@ -188,7 +194,7 @@ fun TasksScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             listOf(
                 "Today (${todos.count { !it.isCompleted }})",
@@ -209,9 +215,11 @@ fun TasksScreen(
                 ) {
                     Text(
                         text = label,
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelMedium,
                         color = if (selected) spec.accentText else spec.primaryText,
-                        modifier = Modifier.padding(vertical = 12.dp)
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp)
                     )
                 }
             }
@@ -520,6 +528,7 @@ fun TasksScreen(
                                         useCachedShadowForList = true,
                                         shape = CircleShape,
                                         cornerRadiusDp = 18.dp,
+                                        contentAlignment = Alignment.Center,
                                         onClick = { onUndoTaskLog(log.id) },
                                         modifier = Modifier.testTag("history_undo_${log.id}")
                                     ) {
@@ -604,9 +613,12 @@ fun ToolPlaygroundScreen(
                 )
             }
             Text(
-                text = "Needle 3 + Whistle Playground",
+                text = "Tool Playground",
                 style = MaterialTheme.typography.titleLarge,
-                color = spec.primaryText
+                color = spec.primaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
         }
 
@@ -637,12 +649,14 @@ fun ToolPlaygroundScreen(
                 depth = if (executeAction) -1 else 1,
                 shape = CircleShape,
                 cornerRadiusDp = 20.dp,
+                contentAlignment = Alignment.Center,
                 onClick = { executeAction = !executeAction }
             ) {
                 Text(
                     text = if (executeAction) "Execute Tier 1: ON" else "Dry-Run Only",
                     style = MaterialTheme.typography.labelLarge,
                     color = if (executeAction) spec.accentText else spec.primaryText,
+                    maxLines = 1,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
                 )
             }
@@ -652,6 +666,7 @@ fun ToolPlaygroundScreen(
                 accentFill = true,
                 shape = CircleShape,
                 cornerRadiusDp = 24.dp,
+                contentAlignment = Alignment.Center,
                 onClick = { onRunCommand(prompt, executeAction) },
                 modifier = Modifier.testTag("playground_run_button")
             ) {
@@ -668,7 +683,8 @@ fun ToolPlaygroundScreen(
                     Text(
                         text = "Run Pipeline",
                         style = MaterialTheme.typography.labelLarge,
-                        color = spec.onAccentText
+                        color = spec.onAccentText,
+                        maxLines = 1
                     )
                 }
             }

@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -58,9 +60,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.local.InstalledModelEntity
+import com.example.data.local.ModelRoleSlot
 import com.example.data.local.SkySettingsState
 import com.example.hub.HubModelFile
 import com.example.hub.HubRepoItem
@@ -74,6 +79,8 @@ import java.util.Locale
 fun ModelHubScreen(
     settings: SkySettingsState,
     hubRepos: List<HubRepoItem>,
+    repoFilesMap: Map<String, List<HubModelFile>>,
+    loadingRepoIds: Set<String>,
     installedModels: List<InstalledModelEntity>,
     downloadTasks: List<DownloadTaskEntity>,
     gatedRepoBanner: Pair<String, String>?,
@@ -81,6 +88,7 @@ fun ModelHubScreen(
     onOpenDrawer: () -> Unit,
     onNavigateBackToChat: () -> Unit,
     onSearchHub: (String, Boolean) -> Unit,
+    onLoadRepoFiles: (String) -> Unit,
     onDownloadStarterPack: () -> Unit,
     onStartDownload: (HubRepoItem, HubModelFile) -> Unit,
     onFetchRepoUrl: (String) -> Unit,
@@ -110,8 +118,10 @@ fun ModelHubScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            val nameHint = uri.lastPathSegment ?: "local_model.gguf"
-            onImportLocalUri(uri, nameHint)
+            val resolvedName = resolveSafDisplayName(context, uri)
+                ?: uri.lastPathSegment?.substringAfterLast('/')
+                ?: "local_model.gguf"
+            onImportLocalUri(uri, resolvedName)
         }
     }
 
@@ -130,8 +140,8 @@ fun ModelHubScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             NeuSurface(
@@ -150,9 +160,15 @@ fun ModelHubScreen(
             }
 
             Text(
-                text = "Hugging Face Model Hub",
+                text = "Model Hub",
                 style = MaterialTheme.typography.titleLarge,
-                color = spec.primaryText
+                color = spec.primaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 4.dp)
             )
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -197,7 +213,7 @@ fun ModelHubScreen(
             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // 1. One-Tap Starter Pack Card (Needle 3 + Whistle + SmolLM2 360M Q8_0)
+            // 1. One-Tap Starter Pack Card (SmolLM2 360M Q8_0)
             item(key = "starter_pack_card") {
                 NeuSurface(
                     depth = 2,
@@ -217,7 +233,7 @@ fun ModelHubScreen(
                             color = spec.primaryText
                         )
                         Text(
-                            text = "Includes Needle 3 (`needle3.cact` 29 MB) + Whistle (`whistle.cact` 17 MB) + SmolLM2 360M Instruct Q8_0 (`386 MB`) for instant voice tasks & local chat.",
+                            text = "Downloads SmolLM2 360M Instruct Q8_0 (about 386 MB) for fast on-device chat replies. Needle 3 and Whistle engines are bootstrapped locally.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = spec.mutedText
                         )
@@ -226,6 +242,7 @@ fun ModelHubScreen(
                             accentFill = true,
                             shape = CircleShape,
                             cornerRadiusDp = 22.dp,
+                            contentAlignment = Alignment.Center,
                             onClick = onDownloadStarterPack,
                             modifier = Modifier.testTag("hub_download_starter_pack_button")
                         ) {
@@ -243,7 +260,8 @@ fun ModelHubScreen(
                                 Text(
                                     text = "Download Starter Pack",
                                     style = MaterialTheme.typography.labelLarge,
-                                    color = spec.onAccentText
+                                    color = spec.onAccentText,
+                                    maxLines = 1
                                 )
                             }
                         }
@@ -291,6 +309,7 @@ fun ModelHubScreen(
                                 BasicTextField(
                                     value = tokenPasteInput,
                                     onValueChange = { tokenPasteInput = it },
+                                    singleLine = true,
                                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = spec.primaryText),
                                     cursorBrush = SolidColor(spec.accent),
                                     modifier = Modifier
@@ -302,7 +321,9 @@ fun ModelHubScreen(
                                             Text(
                                                 text = "Paste hf_... Personal Access Token",
                                                 style = MaterialTheme.typography.bodyMedium,
-                                                color = spec.mutedText
+                                                color = spec.mutedText,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                         inner()
@@ -319,11 +340,7 @@ fun ModelHubScreen(
                                     shape = CircleShape,
                                     cornerRadiusDp = 20.dp,
                                     onClick = {
-                                        val intent = Intent(
-                                            Intent.ACTION_VIEW,
-                                            Uri.parse("https://huggingface.co/settings/tokens")
-                                        )
-                                        context.startActivity(intent)
+                                        safeOpenUrl(context, "https://huggingface.co/settings/tokens")
                                     },
                                     modifier = Modifier.weight(1f),
                                     contentAlignment = Alignment.Center
@@ -332,7 +349,9 @@ fun ModelHubScreen(
                                         text = "Open HF Tokens",
                                         style = MaterialTheme.typography.labelLarge,
                                         color = spec.accentText,
-                                        modifier = Modifier.padding(vertical = 10.dp)
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
                                     )
                                 }
 
@@ -356,7 +375,9 @@ fun ModelHubScreen(
                                         text = "Save Token",
                                         style = MaterialTheme.typography.labelLarge,
                                         color = spec.onAccentText,
-                                        modifier = Modifier.padding(vertical = 10.dp)
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
                                     )
                                 }
                             }
@@ -381,6 +402,7 @@ fun ModelHubScreen(
                                     BasicTextField(
                                         value = oauthClientIdInput,
                                         onValueChange = { oauthClientIdInput = it },
+                                        singleLine = true,
                                         textStyle = MaterialTheme.typography.bodyMedium.copy(color = spec.primaryText),
                                         cursorBrush = SolidColor(spec.accent),
                                         modifier = Modifier
@@ -391,7 +413,9 @@ fun ModelHubScreen(
                                                 Text(
                                                     text = "OAuth Client ID",
                                                     style = MaterialTheme.typography.bodyMedium,
-                                                    color = spec.mutedText
+                                                    color = spec.mutedText,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                             }
                                             inner()
@@ -402,10 +426,11 @@ fun ModelHubScreen(
                                     depth = 1,
                                     shape = CircleShape,
                                     cornerRadiusDp = 20.dp,
+                                    contentAlignment = Alignment.Center,
                                     onClick = {
                                         val url = onBuildOAuthUrl(oauthClientIdInput)
                                         if (url != null) {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                            safeOpenUrl(context, url)
                                         }
                                     }
                                 ) {
@@ -413,6 +438,7 @@ fun ModelHubScreen(
                                         text = "OAuth Sign-In",
                                         style = MaterialTheme.typography.labelLarge,
                                         color = spec.accentText,
+                                        maxLines = 1,
                                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                                     )
                                 }
@@ -439,9 +465,7 @@ fun ModelHubScreen(
                         depth = 1,
                         shape = RoundedCornerShape(18.dp),
                         cornerRadiusDp = 18.dp,
-                        onClick = {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(licenseUrl)))
-                        },
+                        onClick = { safeOpenUrl(context, licenseUrl) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("hub_gated_license_banner")
@@ -523,15 +547,15 @@ fun ModelHubScreen(
                 }
             }
 
-            // 5. Tabs: Reply (GGUF) | Task/Speech (.cact) | Installed Library
+            // 5. Tabs: Reply | Task / STT | Library
             item(key = "hub_tabs") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     listOf(
-                        "Reply (GGUF)",
-                        "Task / Speech (.cact)",
+                        "Reply",
+                        "Task / STT",
                         "Library (${installedModels.size})"
                     ).forEachIndexed { idx, title ->
                         val selected = selectedTab == idx
@@ -553,9 +577,11 @@ fun ModelHubScreen(
                         ) {
                             Text(
                                 text = title,
-                                style = MaterialTheme.typography.labelLarge,
+                                style = MaterialTheme.typography.labelMedium,
                                 color = if (selected) spec.accentText else spec.primaryText,
-                                modifier = Modifier.padding(vertical = 12.dp)
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp)
                             )
                         }
                     }
@@ -591,6 +617,7 @@ fun ModelHubScreen(
                                         searchQuery = it
                                         onSearchHub(it, selectedTab == 1)
                                     },
+                                    singleLine = true,
                                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = spec.primaryText),
                                     cursorBrush = SolidColor(spec.accent),
                                     modifier = Modifier
@@ -600,12 +627,14 @@ fun ModelHubScreen(
                                         if (searchQuery.isEmpty()) {
                                             Text(
                                                 text = if (selectedTab == 0) {
-                                                    "Search GGUF models (SmolLM2, Qwen, Llama, Gemma)…"
+                                                    "Search GGUF models (SmolLM2, Qwen, Llama)…"
                                                 } else {
-                                                    "Search Cactus .cact models (Needle 3, Whistle)…"
+                                                    "Search Cactus .cact models (Needle, Whistle)…"
                                                 },
                                                 style = MaterialTheme.typography.bodyLarge,
-                                                color = spec.mutedText
+                                                color = spec.mutedText,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                         inner()
@@ -629,6 +658,7 @@ fun ModelHubScreen(
                                 BasicTextField(
                                     value = repoUrlInput,
                                     onValueChange = { repoUrlInput = it },
+                                    singleLine = true,
                                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = spec.primaryText),
                                     cursorBrush = SolidColor(spec.accent),
                                     modifier = Modifier
@@ -639,7 +669,9 @@ fun ModelHubScreen(
                                             Text(
                                                 text = "Or paste Hugging Face repo URL / ID…",
                                                 style = MaterialTheme.typography.bodyMedium,
-                                                color = spec.mutedText
+                                                color = spec.mutedText,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                         inner()
@@ -650,6 +682,7 @@ fun ModelHubScreen(
                                 depth = 1,
                                 shape = CircleShape,
                                 cornerRadiusDp = 20.dp,
+                                contentAlignment = Alignment.Center,
                                 onClick = {
                                     if (repoUrlInput.isNotBlank()) {
                                         onFetchRepoUrl(repoUrlInput)
@@ -661,6 +694,7 @@ fun ModelHubScreen(
                                     text = "Fetch",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = spec.accentText,
+                                    maxLines = 1,
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                                 )
                             }
@@ -668,25 +702,33 @@ fun ModelHubScreen(
                     }
                 }
 
-                // Filtered Hub Repo Cards with RAM-Fit Compatibility Badges
+                // Filtered Hub Repo Cards with real file metadata and RAM-Fit Badges
                 val visibleRepos = hubRepos.filter { repo ->
                     if (selectedTab == 1) {
-                        repo.roleSlot != com.example.data.local.ModelRoleSlot.REPLY
+                        repo.roleSlot != ModelRoleSlot.REPLY
                     } else {
-                        repo.roleSlot == com.example.data.local.ModelRoleSlot.REPLY
+                        repo.roleSlot == ModelRoleSlot.REPLY
+                    }
+                }
+
+                if (visibleRepos.isEmpty()) {
+                    item(key = "empty_hub_repos") {
+                        Text(
+                            text = "No matching repositories loaded yet. Try searching above or paste a Hugging Face repo ID.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = spec.mutedText,
+                            modifier = Modifier.padding(vertical = 20.dp)
+                        )
                     }
                 }
 
                 items(visibleRepos, key = { it.repoId }) { repo ->
-                    val file = repo.recommendedFile ?: HubModelFile(
-                        fileName = "${repo.displayName.lowercase().replace(" ", "-")}-q4_k_m.gguf",
-                        sizeBytes = 850_000_000L,
-                        sha256 = null,
-                        quantization = "Q4_K_M",
-                        downloadUrl = "https://huggingface.co/${repo.repoId}/resolve/main/model.gguf"
-                    )
-                    val ramFit = remember(file.sizeBytes) {
-                        ModelMetadataInspector.evaluateRamFit(context, file.sizeBytes)
+                    val recommendedFile = repo.recommendedFile
+                    val loadedFiles = repoFilesMap[repo.repoId]
+                    val isLoadingFiles = repo.repoId in loadingRepoIds
+                    val ramFit = remember(recommendedFile?.sizeBytes) {
+                        val size = recommendedFile?.sizeBytes ?: 0L
+                        if (size > 0L) ModelMetadataInspector.evaluateRamFit(context, size) else null
                     }
 
                     NeuSurface(
@@ -702,40 +744,63 @@ fun ModelHubScreen(
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = repo.displayName,
                                         style = MaterialTheme.typography.titleMedium,
-                                        color = spec.primaryText
+                                        color = spec.primaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
                                         text = repo.repoId,
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = spec.mutedText
+                                        color = spec.mutedText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
 
-                                // RAM-fit badge (Fits / Tight / Too Big)
-                                val badgeColor = when (ramFit) {
-                                    RamFitBadge.FITS -> spec.successText
-                                    RamFitBadge.TIGHT -> spec.warningText
-                                    RamFitBadge.TOO_BIG -> spec.errorText
-                                }
-                                NeuSurface(
-                                    depth = -1,
-                                    useCachedShadowForList = true,
-                                    shape = CircleShape,
-                                    cornerRadiusDp = 14.dp
-                                ) {
-                                    Text(
-                                        text = "RAM: ${ramFit.label}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = badgeColor,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                    )
+                                if (ramFit != null) {
+                                    val badgeColor = when (ramFit) {
+                                        RamFitBadge.FITS -> spec.successText
+                                        RamFitBadge.TIGHT -> spec.warningText
+                                        RamFitBadge.TOO_BIG -> spec.errorText
+                                    }
+                                    NeuSurface(
+                                        depth = -1,
+                                        useCachedShadowForList = true,
+                                        shape = CircleShape,
+                                        cornerRadiusDp = 14.dp,
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "RAM: ${ramFit.label}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = badgeColor,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                } else if (repo.isGated) {
+                                    NeuSurface(
+                                        depth = -1,
+                                        useCachedShadowForList = true,
+                                        shape = CircleShape,
+                                        cornerRadiusDp = 14.dp,
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Gated",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = spec.warningText,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
                                 }
                             }
 
@@ -747,40 +812,168 @@ fun ModelHubScreen(
                                 )
                             }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "${file.quantization} · ${formatSizeMb(file.sizeBytes)}",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = spec.accentText
-                                )
-                                NeuSurface(
-                                    depth = 1,
-                                    useCachedShadowForList = true,
-                                    accentFill = true,
-                                    shape = CircleShape,
-                                    cornerRadiusDp = 20.dp,
-                                    onClick = { onStartDownload(repo, file) }
+                            if (recommendedFile != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    Text(
+                                        text = "${recommendedFile.quantization} · ${formatSizeMb(recommendedFile.sizeBytes)}",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = spec.accentText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    NeuSurface(
+                                        depth = 1,
+                                        useCachedShadowForList = true,
+                                        accentFill = true,
+                                        shape = CircleShape,
+                                        cornerRadiusDp = 20.dp,
+                                        contentAlignment = Alignment.Center,
+                                        onClick = { onStartDownload(repo, recommendedFile) }
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.CloudDownload,
-                                            contentDescription = "Download ${repo.displayName}",
-                                            tint = spec.onAccentText,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Text(
-                                            text = "Download",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = spec.onAccentText
-                                        )
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.CloudDownload,
+                                                contentDescription = "Download ${repo.displayName}",
+                                                tint = spec.onAccentText,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = "Download",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = spec.onAccentText,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (isLoadingFiles) {
+                                            "Fetching real files & sizes…"
+                                        } else if (loadedFiles != null && loadedFiles.isEmpty()) {
+                                            "No downloadable .gguf/.cact files found"
+                                        } else {
+                                            "Tap View Files for real quant sizes"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = spec.mutedText,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    NeuSurface(
+                                        depth = 1,
+                                        useCachedShadowForList = true,
+                                        shape = CircleShape,
+                                        cornerRadiusDp = 20.dp,
+                                        contentAlignment = Alignment.Center,
+                                        onClick = {
+                                            if (!isLoadingFiles) onLoadRepoFiles(repo.repoId)
+                                        }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            if (isLoadingFiles) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(14.dp),
+                                                    strokeWidth = 2.dp,
+                                                    color = spec.accentText
+                                                )
+                                            }
+                                            Text(
+                                                text = if (loadedFiles != null) "Refresh" else "View Files",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = spec.accentText,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (!loadedFiles.isNullOrEmpty()) {
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    ) {
+                                        loadedFiles.take(8).forEach { file ->
+                                            val fileFit = remember(file.sizeBytes) {
+                                                if (file.sizeBytes > 0L) {
+                                                    ModelMetadataInspector.evaluateRamFit(context, file.sizeBytes)
+                                                } else null
+                                            }
+                                            val fitColor = when (fileFit) {
+                                                RamFitBadge.FITS -> spec.successText
+                                                RamFitBadge.TIGHT -> spec.warningText
+                                                RamFitBadge.TOO_BIG -> spec.errorText
+                                                null -> spec.mutedText
+                                            }
+                                            NeuSurface(
+                                                depth = -1,
+                                                useCachedShadowForList = true,
+                                                shape = RoundedCornerShape(14.dp),
+                                                cornerRadiusDp = 14.dp,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = file.fileName,
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = spec.primaryText,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = "${file.quantization} · ${formatSizeMb(file.sizeBytes)} · RAM: ${fileFit?.label ?: "Unknown"}",
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = fitColor,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                    NeuSurface(
+                                                        depth = 1,
+                                                        useCachedShadowForList = true,
+                                                        accentFill = true,
+                                                        shape = CircleShape,
+                                                        cornerRadiusDp = 18.dp,
+                                                        contentAlignment = Alignment.Center,
+                                                        onClick = { onStartDownload(repo, file) }
+                                                    ) {
+                                                        Text(
+                                                            text = "Get",
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = spec.onAccentText,
+                                                            maxLines = 1,
+                                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -789,6 +982,17 @@ fun ModelHubScreen(
                 }
             } else {
                 // Installed Model Library Tab
+                if (installedModels.isEmpty()) {
+                    item(key = "empty_library") {
+                        Text(
+                            text = "No models installed yet. Download the Starter Pack or import a local .gguf/.cact file using the folder icon above.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = spec.mutedText,
+                            modifier = Modifier.padding(vertical = 20.dp)
+                        )
+                    }
+                }
+
                 items(installedModels, key = { it.modelId }) { model ->
                     NeuSurface(
                         depth = 1,
@@ -810,7 +1014,9 @@ fun ModelHubScreen(
                                     Text(
                                         text = model.displayName,
                                         style = MaterialTheme.typography.titleMedium,
-                                        color = spec.primaryText
+                                        color = spec.primaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
                                         text = "Role: ${model.roleSlot.uppercase()} · Arch: ${model.architecture} · Quant: ${model.quantization}",
@@ -849,6 +1055,7 @@ fun ModelHubScreen(
                                     useCachedShadowForList = true,
                                     shape = CircleShape,
                                     cornerRadiusDp = 18.dp,
+                                    contentAlignment = Alignment.Center,
                                     onClick = { onSetDefaultModel(model) }
                                 ) {
                                     Row(
@@ -867,7 +1074,8 @@ fun ModelHubScreen(
                                         Text(
                                             text = if (model.isActiveDefault) "Active Default" else "Set Active",
                                             style = MaterialTheme.typography.labelMedium,
-                                            color = if (model.isActiveDefault) spec.successText else spec.primaryText
+                                            color = if (model.isActiveDefault) spec.successText else spec.primaryText,
+                                            maxLines = 1
                                         )
                                     }
                                 }
@@ -937,12 +1145,16 @@ private fun DownloadTaskRow(
                 Text(
                     text = task.displayName,
                     style = MaterialTheme.typography.titleMedium,
-                    color = spec.primaryText
+                    color = spec.primaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = "${task.status} · ${formatSizeMb(task.downloadedBytes)} / ${formatSizeMb(task.totalBytes)}",
                     style = MaterialTheme.typography.labelMedium,
-                    color = spec.mutedText
+                    color = spec.mutedText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 if (!task.errorMessage.isNullOrBlank()) {
                     Text(
@@ -986,7 +1198,35 @@ private fun DownloadTaskRow(
     }
 }
 
+private fun resolveSafDisplayName(context: android.content.Context, uri: Uri): String? {
+    return try {
+        context.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) cursor.getString(idx)?.takeIf { it.isNotBlank() } else null
+            } else null
+        }
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+private fun safeOpenUrl(context: android.content.Context, url: String) {
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+    } catch (_: Throwable) {
+    }
+}
+
 private fun formatSizeMb(bytes: Long): String {
+    if (bytes <= 0L) return "Size unknown"
     val mb = bytes / (1024.0 * 1024.0)
     return if (mb >= 1024.0) {
         String.format(Locale.US, "%.2f GB", mb / 1024.0)

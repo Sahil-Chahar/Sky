@@ -297,34 +297,58 @@ object CactusNativeBridge {
             )
         }
 
-        // 3. Send SMS (Tier 2): "text Mom I'm on my way", "send sms to Alex saying hello"
+        // 3. Send SMS (Tier 2): "text Mom I'm on my way", "send sms to John Doe saying hello"
+        val smsWithDelimiterRegex = Regex(
+            """^(?:send\s+(?:a\s+)?(?:text|sms|message)\s+to|text|sms|message)\s+(.+?)\s+(?:saying|that|:)\s+(.+)$""",
+            RegexOption.IGNORE_CASE
+        )
+        val smsDelimiterMatch = smsWithDelimiterRegex.find(text)
+        if (smsDelimiterMatch != null) {
+            val recipient = cleanSpokenRecipient(smsDelimiterMatch.groupValues[1])
+            val msg = smsDelimiterMatch.groupValues[2].trim()
+            if (recipient.isNotBlank() && msg.isNotBlank()) {
+                return buildCall(
+                    "send_sms",
+                    mapOf("recipient" to recipient, "message" to msg),
+                    confidence = 0.92f,
+                    matchedKeyword = true
+                )
+            }
+        }
         val smsRegex = Regex(
-            """^(?:send\s+(?:a\s+)?(?:text|sms|message)\s+to|text|sms)\s+([a-zA-Z0-9_+-]+)(?:\s+(?:saying|that|:))?\s+(.+)$""",
+            """^(?:send\s+(?:a\s+)?(?:text|sms|message)\s+to|text|sms)\s+(\+?[0-9][0-9\s\-()]{5,}|[a-zA-Z0-9_.'+-]+)\s+(.+)$""",
             RegexOption.IGNORE_CASE
         )
         val smsMatch = smsRegex.find(text)
         if (smsMatch != null) {
-            val recipient = smsMatch.groupValues[1].trim()
+            val recipient = cleanSpokenRecipient(smsMatch.groupValues[1])
             val msg = smsMatch.groupValues[2].trim()
-            return buildCall(
-                "send_sms",
-                mapOf("recipient" to recipient, "message" to msg),
-                confidence = 0.91f,
-                matchedKeyword = true
-            )
+            if (recipient.isNotBlank() && msg.isNotBlank()) {
+                return buildCall(
+                    "send_sms",
+                    mapOf("recipient" to recipient, "message" to msg),
+                    confidence = 0.90f,
+                    matchedKeyword = true
+                )
+            }
         }
 
-        // 4. Place Call (Tier 2): "call Mom", "dial 555-0199"
-        val callRegex = Regex("""^(?:call|dial|phone)\s+(.+)$""", RegexOption.IGNORE_CASE)
+        // 4. Place Call (Tier 2): "call Mom", "call my dad please", "make a call to John Doe", "dial 555-0199"
+        val callRegex = Regex(
+            """^(?:make\s+a\s+(?:phone\s+)?call\s+to|place\s+a\s+call\s+to|call|dial|phone|ring)\s+(.+)$""",
+            RegexOption.IGNORE_CASE
+        )
         val callMatch = callRegex.find(text)
-        if (callMatch != null && !lower.contains("what") && !lower.contains("function")) {
-            val recipient = callMatch.groupValues[1].trim()
-            return buildCall(
-                "place_call",
-                mapOf("recipient" to recipient),
-                confidence = 0.90f,
-                matchedKeyword = true
-            )
+        if (callMatch != null && !lower.contains("what") && !lower.contains("function") && !lower.contains("called")) {
+            val recipient = cleanSpokenRecipient(callMatch.groupValues[1])
+            if (recipient.isNotBlank()) {
+                return buildCall(
+                    "place_call",
+                    mapOf("recipient" to recipient),
+                    confidence = 0.91f,
+                    matchedKeyword = true
+                )
+            }
         }
 
         // 5. Flashlight / Torch
@@ -525,6 +549,57 @@ object CactusNativeBridge {
             return buildCall("current_time", emptyMap(), confidence = 0.96f, matchedKeyword = true)
         }
 
+        // 18b. Memory tools: recall_memory / forget_memory / remember_fact
+        if (lower.contains("what do you remember") ||
+            lower.contains("my memories") ||
+            lower.contains("show memories") ||
+            lower.contains("list memories")
+        ) {
+            return buildCall("recall_memory", emptyMap(), confidence = 0.95f, matchedKeyword = true)
+        }
+        val forgetRegex = Regex(
+            """^(?:forget(?:\s+that)?|delete\s+memory|remove\s+memory)[:\s]+(.+)$""",
+            RegexOption.IGNORE_CASE
+        )
+        val forgetMatch = forgetRegex.find(text)
+        if (forgetMatch != null) {
+            val target = forgetMatch.groupValues[1].trim().trimEnd('.', '!', '?')
+            if (target.isNotBlank()) {
+                return buildCall(
+                    "forget_memory",
+                    mapOf("query" to target),
+                    confidence = 0.93f,
+                    matchedKeyword = true
+                )
+            }
+        }
+        val rememberRegex = Regex(
+            """^(?:remember(?:\s+this|\s+that)?|don'?t\s+forget(?:\s+that)?|keep\s+in\s+mind(?:\s+that)?)[:\s]+(.+)$""",
+            RegexOption.IGNORE_CASE
+        )
+        val rememberMatch = rememberRegex.find(text)
+        if (rememberMatch != null) {
+            val content = rememberMatch.groupValues[1].trim()
+            if (content.isNotBlank()) {
+                val cLower = content.lowercase()
+                val category = when {
+                    cLower.contains("prefer") || cLower.contains("like ") || cLower.contains("hate ") ||
+                        cLower.contains("always ") || cLower.contains("favorite") || cLower.contains("favourite") -> "preference"
+                    cLower.contains("every ") || cLower.contains("morning") || cLower.contains("usually") -> "routine"
+                    cLower.contains("mom") || cLower.contains("dad") || cLower.contains("wife") ||
+                        cLower.contains("husband") || cLower.contains("brother") || cLower.contains("sister") ||
+                        cLower.contains("friend") -> "person"
+                    else -> "fact"
+                }
+                return buildCall(
+                    "remember_fact",
+                    mapOf("content" to content, "category" to category),
+                    confidence = 0.94f,
+                    matchedKeyword = true
+                )
+            }
+        }
+
         // 19. Open App: "open Camera", "launch Maps"
         val openRegex = Regex("""^(?:open|launch)\s+([a-zA-Z0-9 ._-]+)$""", RegexOption.IGNORE_CASE)
         val openMatch = openRegex.find(text)
@@ -538,5 +613,14 @@ object CactusNativeBridge {
         }
 
         return null
+    }
+
+    private fun cleanSpokenRecipient(raw: String): String {
+        return raw.trim()
+            .trimEnd('.', '!', '?', ',', ';')
+            .replace(Regex("""^(?:to|my|the)\s+""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s+(?:please|now|for\s+me|on\s+(?:mobile|phone|cell))$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+            .trimEnd('.', '!', '?', ',', ';')
     }
 }

@@ -275,5 +275,92 @@ class ExampleUnitTest {
         assertEquals(0L, ModelDownloadManager.computeResumeByteOffset(-50L, 1000L))
         assertEquals(450L, ModelDownloadManager.computeResumeByteOffset(450L, 1000L))
         assertEquals(1000L, ModelDownloadManager.computeResumeByteOffset(1200L, 1000L))
+
+        // Verify mmproj/imatrix filtering and mobile quant priority sorting
+        val multiQuantTreeJson = """
+            [
+              {"path": "mmproj-model-f16.gguf", "size": 500000000},
+              {"path": "imatrix.gguf", "size": 120000},
+              {"path": "qwen-model-F16.gguf", "size": 3000000000},
+              {"path": "qwen-model-Q8_0.gguf", "size": 1600000000},
+              {"path": "qwen-model-Q4_K_M.gguf", "size": 900000000}
+            ]
+        """.trimIndent()
+        val sortedFiles = hubClient.parseRepoTreeJson("Qwen/Qwen2.5-1.5B-GGUF", multiQuantTreeJson)
+        assertEquals(3, sortedFiles.size)
+        assertEquals("qwen-model-Q4_K_M.gguf", sortedFiles[0].fileName)
+        assertEquals("qwen-model-Q8_0.gguf", sortedFiles[1].fileName)
+        assertEquals("qwen-model-F16.gguf", sortedFiles[2].fileName)
+    }
+
+    /**
+     * 5. Natural Call/SMS Parsing, Memory Tool Extraction, and Prompt Memory Injection Test.
+     */
+    @Test
+    fun verifyNaturalCallSmsMemoryExtractionAndPromptInjection() {
+        val bridge = com.example.engine.CactusNativeBridge
+
+        val callMom = bridge.completeToolCall("Call my mom please").parsedCall
+        assertNotNull(callMom)
+        assertEquals("place_call", callMom?.toolName)
+        assertEquals("mom", callMom?.arguments?.get("recipient")?.lowercase())
+
+        val makeCall = bridge.completeToolCall("Make a call to John Doe").parsedCall
+        assertNotNull(makeCall)
+        assertEquals("place_call", makeCall?.toolName)
+        assertEquals("John Doe", makeCall?.arguments?.get("recipient"))
+
+        val ringAlex = bridge.completeToolCall("Ring Alex.").parsedCall
+        assertNotNull(ringAlex)
+        assertEquals("place_call", ringAlex?.toolName)
+        assertEquals("Alex", ringAlex?.arguments?.get("recipient"))
+
+        val smsMulti = bridge.completeToolCall("Text John Doe saying hello there").parsedCall
+        assertNotNull(smsMulti)
+        assertEquals("send_sms", smsMulti?.toolName)
+        assertEquals("John Doe", smsMulti?.arguments?.get("recipient"))
+        assertEquals("hello there", smsMulti?.arguments?.get("message"))
+
+        // Verify memory tools catalog metadata & extraction
+        assertTrue(SkyToolCatalog.byName("remember_fact")?.isReversible == true)
+        assertTrue(SkyToolCatalog.byName("forget_memory")?.isReversible == true)
+        assertEquals(ToolRiskTier.TIER_1, SkyToolCatalog.byName("recall_memory")?.riskTier)
+
+        val remember = bridge.completeToolCall("Remember that I prefer concise answers").parsedCall
+        assertNotNull(remember)
+        assertEquals("remember_fact", remember?.toolName)
+        assertEquals("preference", remember?.arguments?.get("category"))
+        assertTrue(remember?.arguments?.get("content")?.contains("concise") == true)
+
+        val recall = bridge.completeToolCall("What do you remember about me?").parsedCall
+        assertNotNull(recall)
+        assertEquals("recall_memory", recall?.toolName)
+
+        val forget = bridge.completeToolCall("Forget concise answers.").parsedCall
+        assertNotNull(forget)
+        assertEquals("forget_memory", forget?.toolName)
+        assertEquals("concise answers", forget?.arguments?.get("query"))
+
+        // Verify memory injection into system prompt
+        val (rolesWithMem, contentsWithMem) = com.example.engine.LlamaNativeBridge.buildMessages(
+            systemPrompt = "You are Sky.",
+            history = emptyList(),
+            userPrompt = "Hi",
+            screenContextSnippet = null,
+            memories = listOf("User prefers metric units", "Lives in Bengaluru")
+        )
+        assertEquals("system", rolesWithMem[0])
+        assertTrue(contentsWithMem[0].contains("[SAVED USER MEMORIES]:"))
+        assertTrue(contentsWithMem[0].contains("User prefers metric units"))
+        assertTrue(contentsWithMem[0].contains("Lives in Bengaluru"))
+
+        val (_, contentsWithoutMem) = com.example.engine.LlamaNativeBridge.buildMessages(
+            systemPrompt = "You are Sky.",
+            history = emptyList(),
+            userPrompt = "Hi",
+            screenContextSnippet = null,
+            memories = emptyList()
+        )
+        assertFalse(contentsWithoutMem[0].contains("[SAVED USER MEMORIES]:"))
     }
 }

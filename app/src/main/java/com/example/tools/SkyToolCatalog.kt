@@ -150,7 +150,7 @@ object SkyToolCatalog {
             description = "Place a phone call to a contact name or phone number.",
             riskTier = ToolRiskTier.TIER_2,
             isReversible = false,
-            triggerKeywords = listOf("call", "dial", "phone"),
+            triggerKeywords = listOf("call", "dial", "phone", "ring", "make a call"),
             parameters = listOf(
                 SkyToolParam("recipient", "string", "Contact name or phone number, e.g., Mom or 555-0192")
             )
@@ -161,7 +161,7 @@ object SkyToolCatalog {
             description = "Send an SMS text message to a contact or phone number.",
             riskTier = ToolRiskTier.TIER_2,
             isReversible = false,
-            triggerKeywords = listOf("text", "sms", "message"),
+            triggerKeywords = listOf("text", "sms", "message", "send a text", "send sms"),
             parameters = listOf(
                 SkyToolParam("recipient", "string", "Contact name or phone number, e.g., Alex"),
                 SkyToolParam("message", "string", "Exact SMS body text, e.g., On my way home")
@@ -334,6 +334,46 @@ object SkyToolCatalog {
             isReversible = false,
             triggerKeywords = listOf("what time is it", "current time", "what's today's date"),
             parameters = emptyList()
+        ),
+        SkyToolDefinition(
+            name = "remember_fact",
+            title = "Save Memory",
+            description = "Save a personal fact, preference, person detail, or routine into long-term local Memory.",
+            riskTier = ToolRiskTier.TIER_1,
+            isReversible = true,
+            triggerKeywords = listOf("remember", "don't forget", "keep in mind", "my name is", "i live in", "i prefer"),
+            parameters = listOf(
+                SkyToolParam("content", "string", "Fact or preference to remember, e.g., I prefer concise answers"),
+                SkyToolParam(
+                    "category",
+                    "string",
+                    "Memory category",
+                    required = false,
+                    enumValues = listOf("fact", "preference", "person", "routine", "general")
+                )
+            )
+        ),
+        SkyToolDefinition(
+            name = "recall_memory",
+            title = "Recall Memories",
+            description = "Show saved facts and preferences from local Memory.",
+            riskTier = ToolRiskTier.TIER_1,
+            isReversible = false,
+            triggerKeywords = listOf("what do you remember", "my memories", "show memories", "list memories"),
+            parameters = listOf(
+                SkyToolParam("query", "string", "Optional filter query", required = false)
+            )
+        ),
+        SkyToolDefinition(
+            name = "forget_memory",
+            title = "Forget Memory",
+            description = "Delete a matching item from local Memory.",
+            riskTier = ToolRiskTier.TIER_1,
+            isReversible = true,
+            triggerKeywords = listOf("forget", "delete memory", "remove memory"),
+            parameters = listOf(
+                SkyToolParam("query", "string", "Text identifying the memory to forget")
+            )
         )
     )
 

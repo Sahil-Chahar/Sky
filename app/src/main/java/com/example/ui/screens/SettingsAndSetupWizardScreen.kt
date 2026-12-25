@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -56,6 +57,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -65,6 +68,7 @@ import com.example.data.local.InstalledModelEntity
 import com.example.data.local.ModelRoleSlot
 import com.example.data.local.SkySettingsState
 import com.example.data.local.ToolRiskTier
+import com.example.engine.LlamaNativeBridge
 import com.example.tools.SkyToolCatalog
 import com.example.ui.SkyAppViewModel
 import com.example.ui.components.NeuSurface
@@ -181,9 +185,11 @@ fun GuidedSetupWizardScreen(
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Sky Guided Setup Wizard",
+                    text = "Sky Setup Wizard",
                     style = MaterialTheme.typography.titleLarge,
-                    color = spec.primaryText
+                    color = spec.primaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = "Grant permissions upfront so device tasks never show popups",
@@ -268,11 +274,13 @@ fun GuidedSetupWizardScreen(
                                 text = if (hasMic && hasAssistantRole) {
                                     "Finish Setup"
                                 } else {
-                                    "Start / Continue Guided Setup (Step ${guidedSequenceStep + 1})"
+                                    "Start / Continue Setup (Step ${guidedSequenceStep + 1})"
                                 },
                                 style = MaterialTheme.typography.labelLarge,
                                 color = spec.onAccentText,
-                                modifier = Modifier.padding(vertical = 14.dp)
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp)
                             )
                         }
                     }
@@ -283,7 +291,7 @@ fun GuidedSetupWizardScreen(
             item {
                 SetupChecklistRow(
                     title = "1. Microphone, Contacts, Phone, SMS & Calendar",
-                    subtitle = "Required for 16 kHz Whistle STT and silent call/SMS/calendar execution.",
+                    subtitle = "Required for speech input and direct call, SMS, and calendar tasks.",
                     isGranted = hasMic && hasContacts && hasPhoneSms && hasCalendar,
                     actionLabel = "Grant Runtime",
                     onClick = { permLauncher.launch(runtimePermissions) }
@@ -293,9 +301,9 @@ fun GuidedSetupWizardScreen(
             item {
                 SetupChecklistRow(
                     title = "2. Do Not Disturb Policy Access",
-                    subtitle = "Allows `do_not_disturb` tool to toggle interruption filters silently.",
+                    subtitle = "Allows Do Not Disturb tool to toggle interruption filters silently.",
                     isGranted = hasDndPolicy,
-                    actionLabel = "Open DND Settings",
+                    actionLabel = "Open DND",
                     onClick = {
                         safeStartSettings(context, Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
                     }
@@ -305,7 +313,7 @@ fun GuidedSetupWizardScreen(
             item {
                 SetupChecklistRow(
                     title = "3. Modify System Settings (Write Settings)",
-                    subtitle = "Allows `brightness` tool to set display brightness without UI.",
+                    subtitle = "Allows the brightness tool to adjust display brightness silently.",
                     isGranted = hasWriteSettings,
                     actionLabel = "Allow Write",
                     onClick = {
@@ -321,9 +329,9 @@ fun GuidedSetupWizardScreen(
             item {
                 SetupChecklistRow(
                     title = "4. Battery Optimization Exemption",
-                    subtitle = "Keeps `SkyVoiceInteractionService` warm for < 300 ms power-button wake.",
+                    subtitle = "Keeps the Sky voice service warm for fast power-button wake.",
                     isGranted = hasBatteryExemption,
-                    actionLabel = "Exempt Battery",
+                    actionLabel = "Exempt",
                     onClick = {
                         safeStartSettings(
                             context,
@@ -337,10 +345,10 @@ fun GuidedSetupWizardScreen(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 item {
                     SetupChecklistRow(
-                        title = "5a. Android 13+ Allow Restricted Settings (Sideloaded APK)",
-                        subtitle = "Before enabling Accessibility on Android 13+, open App Info → tap ⋮ (top-right) → 'Allow restricted settings'.",
+                        title = "5a. Android 13+ Allow Restricted Settings",
+                        subtitle = "Before enabling Accessibility on sideloaded APKs, open App Info, tap the 3-dot menu, and choose Allow restricted settings.",
                         isGranted = hasAccessibility,
-                        actionLabel = "Open App Info",
+                        actionLabel = "App Info",
                         onClick = {
                             safeStartSettings(
                                 context,
@@ -354,8 +362,8 @@ fun GuidedSetupWizardScreen(
 
             item {
                 SetupChecklistRow(
-                    title = "5b. Sky Accessibility Service (Best-Effort Quick Settings)",
-                    subtitle = "Used only to click Wi-Fi / Bluetooth Quick Settings tiles; falls back to Connectivity / Bluetooth Settings if off.",
+                    title = "5b. Sky Accessibility Service",
+                    subtitle = "Used only to toggle Wi-Fi and Bluetooth Quick Settings tiles; falls back to Settings if off.",
                     isGranted = hasAccessibility,
                     actionLabel = "Accessibility",
                     onClick = {
@@ -366,13 +374,13 @@ fun GuidedSetupWizardScreen(
 
             item {
                 SetupChecklistRow(
-                    title = "6. Make Sky Your Default Digital Assistant (ROLE_ASSISTANT)",
-                    subtitle = "Deep-links to Default Digital Assistant (`ACTION_VOICE_INPUT_SETTINGS`).\n" +
-                        "• Pixel: Settings → System → Gestures → Press & hold power button → Digital assistant.\n" +
-                        "• Samsung: Settings → Advanced features → Side button → Press and hold → Digital assistant.\n" +
-                        "Replaces Gemini/Bixby on that gesture and is 100% reversible anytime.",
+                    title = "6. Default Digital Assistant (ROLE_ASSISTANT)",
+                    subtitle = "Opens Default Digital Assistant settings.\n" +
+                        "• Pixel: System → Gestures → Press & hold power button → Digital assistant.\n" +
+                        "• Samsung: Advanced features → Side button → Press and hold → Digital assistant.\n" +
+                        "100% reversible anytime.",
                     isGranted = hasAssistantRole,
-                    actionLabel = "Choose Assistant",
+                    actionLabel = "Choose",
                     onClick = {
                         safeStartSettings(context, Settings.ACTION_VOICE_INPUT_SETTINGS)
                     }
@@ -394,6 +402,7 @@ fun GuidedSetupWizardScreen(
                         text = "Save & Return to Sky",
                         style = MaterialTheme.typography.labelLarge,
                         color = spec.accentText,
+                        maxLines = 1,
                         modifier = Modifier.padding(vertical = 14.dp)
                     )
                 }
@@ -449,12 +458,14 @@ private fun SetupChecklistRow(
                 useCachedShadowForList = true,
                 shape = CircleShape,
                 cornerRadiusDp = 18.dp,
+                contentAlignment = Alignment.Center,
                 onClick = onClick
             ) {
                 Text(
                     text = if (isGranted) "Granted" else actionLabel,
                     style = MaterialTheme.typography.labelMedium,
                     color = if (isGranted) spec.successText else spec.accentText,
+                    maxLines = 1,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                 )
             }
@@ -470,12 +481,19 @@ fun SettingsScreen(
     onNavigateBackToChat: () -> Unit,
     onUpdateSettings: ((SkySettingsState) -> SkySettingsState) -> Unit,
     onSelectDefaultModel: (InstalledModelEntity) -> Unit,
+    onOpenModelHub: () -> Unit,
+    onOpenMemory: () -> Unit,
     onOpenSetupWizard: () -> Unit,
     onOpenPlayground: () -> Unit,
     onWipeAllData: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val spec = SkyTheme.spec
+    val sliderColors = SliderDefaults.colors(
+        thumbColor = spec.accentFill,
+        activeTrackColor = spec.accentFill,
+        inactiveTrackColor = spec.lo
+    )
     var showAdvanced by remember { mutableStateOf(false) }
     var showTasksConfig by remember { mutableStateOf(false) }
     var confirmWipe by remember { mutableStateOf(false) }
@@ -494,7 +512,7 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             NeuSurface(
@@ -514,12 +532,17 @@ fun SettingsScreen(
             Text(
                 text = "Settings",
                 style = MaterialTheme.typography.titleLarge,
-                color = spec.primaryText
+                color = spec.primaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.weight(1f)
             )
             NeuSurface(
                 depth = 1,
                 shape = CircleShape,
                 cornerRadiusDp = 24.dp,
+                contentAlignment = Alignment.Center,
                 onClick = onOpenSetupWizard,
                 modifier = Modifier.testTag("settings_reopen_wizard_button")
             ) {
@@ -527,6 +550,7 @@ fun SettingsScreen(
                     text = "Wizard",
                     style = MaterialTheme.typography.labelLarge,
                     color = spec.accentText,
+                    maxLines = 1,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
                 )
             }
@@ -577,7 +601,9 @@ fun SettingsScreen(
                                         text = mode.displayName,
                                         style = MaterialTheme.typography.labelLarge,
                                         color = if (selected) spec.accentText else spec.primaryText,
-                                        modifier = Modifier.padding(vertical = 12.dp)
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp)
                                     )
                                 }
                             }
@@ -605,7 +631,9 @@ fun SettingsScreen(
                                         text = preset.displayName,
                                         style = MaterialTheme.typography.labelLarge,
                                         color = if (selected) spec.accentText else spec.primaryText,
-                                        modifier = Modifier.padding(vertical = 10.dp)
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp)
                                     )
                                 }
                             }
@@ -614,7 +642,123 @@ fun SettingsScreen(
                 }
             }
 
-            // Group 2: Voice & Assistant (Model Slots, Siri Glow vs Siri Orb, VAD Endpoint, TTS)
+            // Group 2: Chat Intelligence & Persistent Memory
+            item {
+                NeuSurface(
+                    depth = 1,
+                    shape = RoundedCornerShape(24.dp),
+                    cornerRadiusDp = 24.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = "Chat Speed & Memory",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = spec.primaryText
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Live Prompt Prefill (while typing)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = spec.primaryText
+                                )
+                                Text(
+                                    text = "Warms KV cache as you type for faster first token",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = spec.mutedText
+                                )
+                            }
+                            NeuSurface(
+                                depth = if (settings.promptPrefillWhileTyping) -1 else 1,
+                                shape = CircleShape,
+                                cornerRadiusDp = 18.dp,
+                                contentAlignment = Alignment.Center,
+                                onClick = {
+                                    onUpdateSettings {
+                                        it.copy(promptPrefillWhileTyping = !it.promptPrefillWhileTyping)
+                                    }
+                                },
+                                modifier = Modifier.testTag("settings_prefill_toggle")
+                            ) {
+                                Text(
+                                    text = if (settings.promptPrefillWhileTyping) "ON" else "OFF",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (settings.promptPrefillWhileTyping) spec.accentText else spec.mutedText,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Use Saved Memories in Chat",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = spec.primaryText
+                                )
+                                Text(
+                                    text = "Always skipped in Ghost Mode for privacy",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = spec.mutedText
+                                )
+                            }
+                            NeuSurface(
+                                depth = if (settings.memoryEnabled) -1 else 1,
+                                shape = CircleShape,
+                                cornerRadiusDp = 18.dp,
+                                contentAlignment = Alignment.Center,
+                                onClick = {
+                                    onUpdateSettings { it.copy(memoryEnabled = !it.memoryEnabled) }
+                                },
+                                modifier = Modifier.testTag("settings_memory_toggle")
+                            ) {
+                                Text(
+                                    text = if (settings.memoryEnabled) "ON" else "OFF",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (settings.memoryEnabled) spec.accentText else spec.mutedText,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+
+                        NeuSurface(
+                            depth = 1,
+                            shape = CircleShape,
+                            cornerRadiusDp = 20.dp,
+                            contentAlignment = Alignment.Center,
+                            onClick = onOpenMemory,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_open_memory_button")
+                        ) {
+                            Text(
+                                text = "Open Memory Manager",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = spec.accentText,
+                                maxLines = 1,
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Group 3: Voice & Assistant (Model Slots, Siri Glow vs Siri Orb, VAD Endpoint, TTS)
             item {
                 NeuSurface(
                     depth = 1,
@@ -660,37 +804,67 @@ fun SettingsScreen(
                             }
                         }
 
-                        // Active Model per Role Slot
+                        // Active Model per Role Slot (stacked layout prevents overlap on narrow screens)
                         ModelRoleSlot.entries.forEach { slot ->
                             val active = installedModels.firstOrNull {
                                 it.roleSlot == slot.id && it.isActiveDefault
                             } ?: installedModels.firstOrNull { it.roleSlot == slot.id }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = slot.displayName,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = spec.mutedText
-                                )
-                                Text(
-                                    text = active?.displayName ?: "Not installed",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = spec.accentText,
-                                    modifier = Modifier.clickable {
-                                        if (active != null) onSelectDefaultModel(active)
+                            NeuSurface(
+                                depth = -1,
+                                useCachedShadowForList = true,
+                                shape = RoundedCornerShape(14.dp),
+                                cornerRadiusDp = 14.dp,
+                                onClick = {
+                                    if (active != null && !active.isActiveDefault) {
+                                        onSelectDefaultModel(active)
+                                    } else {
+                                        onOpenModelHub()
                                     }
-                                )
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = slot.displayName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = spec.mutedText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = active?.displayName ?: "Not installed",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (active != null) spec.accentText else spec.warningText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = if (active != null && !active.isActiveDefault) "Set Active" else "Manage",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = spec.mutedText,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
                             }
                         }
 
-                        // VAD Endpointing Slider (600–1000 ms, default 650 ms)
+                        // VAD Endpointing Slider (550–1100 ms)
                         Column {
                             Text(
-                                text = "VAD Silence Endpoint: ${settings.vadSilenceMs} ms (from end-of-speech)",
+                                text = "VAD Silence Endpoint: ${settings.vadSilenceMs} ms",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = spec.primaryText
                             )
@@ -699,31 +873,35 @@ fun SettingsScreen(
                                 onValueChange = { v ->
                                     onUpdateSettings { it.copy(vadSilenceMs = v.toInt()) }
                                 },
-                                valueRange = 550f..1100f
+                                valueRange = 550f..1100f,
+                                colors = sliderColors
                             )
                         }
 
-                        // TTS Speech Rate & Toggle
+                        // TTS Toggle
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = "Speak Assistant Replies (Android TTS)",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = spec.primaryText
+                                color = spec.primaryText,
+                                modifier = Modifier.weight(1f)
                             )
                             NeuSurface(
                                 depth = if (settings.ttsEnabled) -1 else 1,
                                 shape = CircleShape,
                                 cornerRadiusDp = 18.dp,
+                                contentAlignment = Alignment.Center,
                                 onClick = { onUpdateSettings { it.copy(ttsEnabled = !it.ttsEnabled) } }
                             ) {
                                 Text(
                                     text = if (settings.ttsEnabled) "ON" else "OFF",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = if (settings.ttsEnabled) spec.accentText else spec.mutedText,
+                                    maxLines = 1,
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                                 )
                             }
@@ -732,7 +910,7 @@ fun SettingsScreen(
                 }
             }
 
-            // Group 3: Tasks & Risk-Tier Controls (Per-Tool Enable + Tier 2 "Run Instantly" Override)
+            // Group 4: Tasks & Risk-Tier Controls (Per-Tool Enable + Tier 2 "Run Instantly" Override)
             item {
                 NeuSurface(
                     depth = 1,
@@ -753,12 +931,12 @@ fun SettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Device Tasks & Tier 2 Countdown Controls",
+                                    text = "Device Tasks & Tier 2 Controls",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = spec.primaryText
                                 )
                                 Text(
-                                    text = "Per-task on/off & 'Run instantly' toggle for Tier 2 (calls/SMS)",
+                                    text = "Per-task on/off & instant toggle for calls/SMS",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = spec.mutedText
                                 )
@@ -789,7 +967,7 @@ fun SettingsScreen(
                                     ) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Column(modifier = Modifier.weight(1f)) {
@@ -809,6 +987,7 @@ fun SettingsScreen(
                                                 useCachedShadowForList = true,
                                                 shape = CircleShape,
                                                 cornerRadiusDp = 16.dp,
+                                                contentAlignment = Alignment.Center,
                                                 onClick = {
                                                     onUpdateSettings { state ->
                                                         val next = if (isEnabled) {
@@ -824,6 +1003,7 @@ fun SettingsScreen(
                                                     text = if (isEnabled) "Enabled" else "Off",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     color = if (isEnabled) spec.successText else spec.mutedText,
+                                                    maxLines = 1,
                                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                                                 )
                                             }
@@ -832,19 +1012,21 @@ fun SettingsScreen(
                                         if (isTier2) {
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
                                                 Text(
                                                     text = "Run instantly (skip 3s countdown)",
                                                     style = MaterialTheme.typography.bodyMedium,
-                                                    color = spec.warningText
+                                                    color = spec.warningText,
+                                                    modifier = Modifier.weight(1f)
                                                 )
                                                 NeuSurface(
                                                     depth = if (runInstantly) -1 else 1,
                                                     useCachedShadowForList = true,
                                                     shape = CircleShape,
                                                     cornerRadiusDp = 16.dp,
+                                                    contentAlignment = Alignment.Center,
                                                     onClick = {
                                                         onUpdateSettings { state ->
                                                             val next = if (runInstantly) {
@@ -861,6 +1043,7 @@ fun SettingsScreen(
                                                         text = if (runInstantly) "Instant" else "3s Countdown",
                                                         style = MaterialTheme.typography.labelMedium,
                                                         color = if (runInstantly) spec.warningText else spec.accentText,
+                                                        maxLines = 1,
                                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                                                     )
                                                 }
@@ -874,7 +1057,7 @@ fun SettingsScreen(
                 }
             }
 
-            // Group 4: Advanced (Collapsed by default)
+            // Group 5: Advanced (Performance, Sampling, Diagnostics, Playground & Wipe Data)
             item {
                 NeuSurface(
                     depth = 1,
@@ -895,9 +1078,10 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Advanced (Sampling, Playground & Wipe Data)",
+                                text = "Advanced (Speed, Sampling & Data)",
                                 style = MaterialTheme.typography.titleMedium,
-                                color = spec.primaryText
+                                color = spec.primaryText,
+                                modifier = Modifier.weight(1f)
                             )
                             Icon(
                                 imageVector = if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
@@ -907,23 +1091,199 @@ fun SettingsScreen(
                         }
 
                         if (showAdvanced) {
-                            Text(
-                                text = String.format(
-                                    Locale.US,
-                                    "Temperature: %.2f  |  Top-P: %.2f  |  Threads: %d  |  Context: %d",
-                                    settings.llmTemperature,
-                                    settings.llmTopP,
-                                    settings.llmThreads,
-                                    settings.llmContextSize
-                                ),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = spec.mutedText
-                            )
-                            Slider(
-                                value = settings.llmTemperature,
-                                onValueChange = { v -> onUpdateSettings { it.copy(llmTemperature = v) } },
-                                valueRange = 0.0f..1.5f
-                            )
+                            val sysInfo = remember { LlamaNativeBridge.systemInfoOrNull() }
+                            val modelInfo = remember(installedModels, showAdvanced) {
+                                LlamaNativeBridge.loadedModelInfoOrNull()
+                            }
+                            if (!sysInfo.isNullOrBlank() || !modelInfo.isNullOrBlank()) {
+                                NeuSurface(
+                                    depth = -1,
+                                    shape = RoundedCornerShape(14.dp),
+                                    cornerRadiusDp = 14.dp,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = "llama.cpp Runtime Diagnostics",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = spec.accentText
+                                        )
+                                        if (!sysInfo.isNullOrBlank()) {
+                                            Text(
+                                                text = sysInfo,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = spec.mutedText
+                                            )
+                                        }
+                                        if (!modelInfo.isNullOrBlank()) {
+                                            Text(
+                                                text = "Loaded: $modelInfo",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = spec.primaryText
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Flash Attention toggle
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Flash Attention (AUTO)",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = spec.primaryText
+                                    )
+                                    Text(
+                                        text = "Faster long-prompt prefill and lower KV RAM",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = spec.mutedText
+                                    )
+                                }
+                                NeuSurface(
+                                    depth = if (settings.llmFlashAttn) -1 else 1,
+                                    shape = CircleShape,
+                                    cornerRadiusDp = 18.dp,
+                                    contentAlignment = Alignment.Center,
+                                    onClick = {
+                                        onUpdateSettings { it.copy(llmFlashAttn = !it.llmFlashAttn) }
+                                    },
+                                    modifier = Modifier.testTag("settings_flash_attn_toggle")
+                                ) {
+                                    Text(
+                                        text = if (settings.llmFlashAttn) "ON" else "OFF",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (settings.llmFlashAttn) spec.accentText else spec.mutedText,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+
+                            // Threads slider (0 = Auto perf cores)
+                            Column {
+                                val threadLabel = if (settings.llmThreads <= 0) "Auto (perf cores)" else "${settings.llmThreads}"
+                                Text(
+                                    text = "CPU Threads: $threadLabel",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = spec.primaryText
+                                )
+                                Slider(
+                                    value = settings.llmThreads.coerceIn(0, 12).toFloat(),
+                                    onValueChange = { v ->
+                                        onUpdateSettings { it.copy(llmThreads = v.toInt()) }
+                                    },
+                                    valueRange = 0f..12f,
+                                    steps = 11,
+                                    colors = sliderColors
+                                )
+                            }
+
+                            // Context size selector
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "Context Window: ${settings.llmContextSize} tokens",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = spec.primaryText
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    listOf(1024, 2048, 4096, 8192).forEach { ctxSize ->
+                                        val selected = settings.llmContextSize == ctxSize
+                                        NeuSurface(
+                                            depth = if (selected) -1 else 1,
+                                            pressed = selected,
+                                            shape = CircleShape,
+                                            cornerRadiusDp = 18.dp,
+                                            contentAlignment = Alignment.Center,
+                                            onClick = {
+                                                onUpdateSettings { it.copy(llmContextSize = ctxSize) }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(
+                                                text = "$ctxSize",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (selected) spec.accentText else spec.primaryText,
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(vertical = 8.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Max Tokens slider
+                            Column {
+                                Text(
+                                    text = "Max Output Tokens: ${settings.llmMaxTokens}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = spec.primaryText
+                                )
+                                Slider(
+                                    value = settings.llmMaxTokens.coerceIn(128, 2048).toFloat(),
+                                    onValueChange = { v ->
+                                        val rounded = ((v / 64f).toInt() * 64).coerceIn(128, 2048)
+                                        onUpdateSettings { it.copy(llmMaxTokens = rounded) }
+                                    },
+                                    valueRange = 128f..2048f,
+                                    colors = sliderColors
+                                )
+                            }
+
+                            // Temperature slider
+                            Column {
+                                Text(
+                                    text = String.format(Locale.US, "Temperature: %.2f", settings.llmTemperature),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = spec.primaryText
+                                )
+                                Slider(
+                                    value = settings.llmTemperature,
+                                    onValueChange = { v -> onUpdateSettings { it.copy(llmTemperature = v) } },
+                                    valueRange = 0.0f..1.5f,
+                                    colors = sliderColors
+                                )
+                            }
+
+                            // Top-P slider
+                            Column {
+                                Text(
+                                    text = String.format(Locale.US, "Top-P: %.2f", settings.llmTopP),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = spec.primaryText
+                                )
+                                Slider(
+                                    value = settings.llmTopP,
+                                    onValueChange = { v -> onUpdateSettings { it.copy(llmTopP = v) } },
+                                    valueRange = 0.1f..1.0f,
+                                    colors = sliderColors
+                                )
+                            }
+
+                            // Repeat Penalty slider
+                            Column {
+                                Text(
+                                    text = String.format(Locale.US, "Repeat Penalty: %.2f", settings.llmRepeatPenalty),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = spec.primaryText
+                                )
+                                Slider(
+                                    value = settings.llmRepeatPenalty,
+                                    onValueChange = { v -> onUpdateSettings { it.copy(llmRepeatPenalty = v) } },
+                                    valueRange = 1.0f..1.4f,
+                                    colors = sliderColors
+                                )
+                            }
 
                             NeuSurface(
                                 depth = 1,
@@ -934,7 +1294,7 @@ fun SettingsScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(vertical = 12.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
@@ -944,9 +1304,10 @@ fun SettingsScreen(
                                         tint = spec.accentText
                                     )
                                     Text(
-                                        text = "Open Needle 3 + Whistle Tool Playground",
+                                        text = "Open Tool Playground",
                                         style = MaterialTheme.typography.labelLarge,
-                                        color = spec.accentText
+                                        color = spec.accentText,
+                                        maxLines = 1
                                     )
                                 }
                             }
@@ -970,7 +1331,7 @@ fun SettingsScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(vertical = 12.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
@@ -981,12 +1342,14 @@ fun SettingsScreen(
                                     )
                                     Text(
                                         text = if (confirmWipe) {
-                                            "Tap Again to Confirm Wipe All Data"
+                                            "Tap Again to Confirm Wipe"
                                         } else {
-                                            "Wipe All Local Chats, Embeddings, Models & Keys"
+                                            "Wipe Chats, Memories, Models & Keys"
                                         },
                                         style = MaterialTheme.typography.labelLarge,
-                                        color = spec.errorText
+                                        color = spec.errorText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -1036,7 +1399,10 @@ fun AboutSkyScreen(
             Text(
                 text = "About Sky",
                 style = MaterialTheme.typography.titleLarge,
-                color = spec.primaryText
+                color = spec.primaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
         }
 
@@ -1055,19 +1421,22 @@ fun AboutSkyScreen(
                 Text(
                     text = "Sky · On-Device Android Assistant",
                     style = MaterialTheme.typography.titleLarge,
-                    color = spec.primaryText
+                    color = spec.primaryText,
+                    textAlign = TextAlign.Center
                 )
                 Text(
                     text = "Package: com.sky.assistant · 100% On-Device AI Inference",
                     style = MaterialTheme.typography.labelMedium,
                     color = spec.accentText,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center
                 )
                 Text(
-                    text = "• Speech Engine: Cactus Compute Whistle (`whistle.cact`, 16 kHz mono STT)\n" +
-                        "• Task & Embedding Engine: Cactus Compute Needle 3 (`needle3.cact`, grammar-constrained tool calling + 384-d `needle_embed` vectors)\n" +
-                        "• Conversational Reply Engine: `llama.cpp` JNI (`libllama_jni.so`, GGUF streaming with SmolLM2 / Qwen / Llama / Gemma)\n" +
-                        "• Privacy Guarantee: Zero analytics, zero telemetry, never logs tokens or transcripts. Network is used only for Hugging Face Hub downloads and explicit `web_search` commands.",
+                    text = "• Speech Engine: Android SpeechRecognizer (16 kHz voice input)\n" +
+                        "• Task & Embedding Engine: Local intent router & 384-d semantic vectors (needle3.cact / whistle.cact ready)\n" +
+                        "• Conversational Reply Engine: llama.cpp JNI (libllama_jni.so) with KV cache reuse, Flash Attention AUTO, and dynamic perf-core thread detection\n" +
+                        "• Memory: Persistent on-device Memory store (always skipped in Ghost Mode)\n" +
+                        "• Privacy: Zero analytics or telemetry. Network is used only for Hugging Face downloads and explicit web searches.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = spec.mutedText
                 )

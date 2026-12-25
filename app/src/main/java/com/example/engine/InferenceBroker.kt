@@ -197,6 +197,17 @@ class InferenceBroker(
                     isGhostMode = false
                 )
             )
+        },
+        onMemoryCreatedForEmbedding = { memId, content ->
+            embeddingQueue.enqueue(
+                EmbeddingJob(
+                    sourceType = "MEMORY",
+                    sourceId = memId,
+                    sessionId = null,
+                    text = content,
+                    isGhostMode = false
+                )
+            )
         }
     )
 
@@ -378,7 +389,8 @@ class InferenceBroker(
     suspend fun streamReplyForQuery(
         history: List<ChatMessageEntity>,
         userPrompt: String,
-        screenContextSnippet: String? = null
+        screenContextSnippet: String? = null,
+        isGhostMode: Boolean = false
     ): Flow<ReplyStreamChunk> {
         val activeReplyModel = repository.getActiveModelForRole(ModelRoleSlot.REPLY)
             ?: return flowOf(
@@ -394,13 +406,47 @@ class InferenceBroker(
                 )
             )
         val settings = encryptedPrefs.settings.value
+        val memories = if (settings.memoryEnabled && !isGhostMode) {
+            repository.getEnabledMemoriesSnapshot().map { it.content }
+        } else {
+            emptyList()
+        }
         return LlamaNativeBridge.streamCompletion(
             context = context,
             model = activeReplyModel,
             settings = settings,
             history = history,
             userPrompt = userPrompt,
-            screenContextSnippet = screenContextSnippet
+            screenContextSnippet = screenContextSnippet,
+            memories = memories
+        )
+    }
+
+    /**
+     * Incrementally pre-processes a draft prompt into the llama.cpp KV cache while the user types.
+     */
+    suspend fun prefillDraftForQuery(
+        history: List<ChatMessageEntity>,
+        draftPrompt: String,
+        isGhostMode: Boolean = false,
+        onStateChanged: (Boolean) -> Unit = {}
+    ) {
+        val settings = encryptedPrefs.settings.value
+        if (!settings.promptPrefillWhileTyping) return
+        val activeReplyModel = repository.getActiveModelForRole(ModelRoleSlot.REPLY) ?: return
+        val memories = if (settings.memoryEnabled && !isGhostMode) {
+            repository.getEnabledMemoriesSnapshot().map { it.content }
+        } else {
+            emptyList()
+        }
+        LlamaNativeBridge.prefillPrompt(
+            context = context,
+            model = activeReplyModel,
+            settings = settings,
+            history = history,
+            draftPrompt = draftPrompt,
+            memories = memories,
+            onStateChanged = onStateChanged
         )
     }
 

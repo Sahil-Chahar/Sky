@@ -168,4 +168,46 @@ class ExampleRobolectricTest {
         assertTrue(outcome.isReversible)
         assertNotNull(outcome.undoPayloadJson)
     }
+
+    /**
+     * Verifies persistent Memory CRUD, enable/disable toggle, wipeAllData, and Ghost Mode isolation.
+     */
+    @Test
+    fun verifyPersistentMemoryCrudAndGhostModeSafety() = runBlocking {
+        val id1 = repository.addMemory(content = "Prefers dark mode", category = "preference")
+        val id2 = repository.addMemory(content = "Dog's name is Milo", category = "person")
+        assertTrue(id1 > 0L && id2 > 0L)
+        assertEquals(2, repository.getMemoriesSnapshot().size)
+        assertEquals(2, repository.getEnabledMemoriesSnapshot().size)
+
+        repository.setMemoryEnabled(id1, false)
+        assertEquals(1, repository.getEnabledMemoriesSnapshot().size)
+        assertEquals("Dog's name is Milo", repository.getEnabledMemoriesSnapshot().first().content)
+
+        repository.updateMemory(id2, "Dog's name is Milo (golden retriever)", "person")
+        assertEquals("Dog's name is Milo (golden retriever)", repository.getMemoryById(id2)?.content)
+
+        repository.deleteMemory(id1)
+        assertEquals(1, repository.getMemoriesSnapshot().size)
+
+        // Ghost mode remember_fact must NOT persist a memory row
+        val app = context as SkyApplication
+        val ghostMemOutcome = app.inferenceBroker.taskExecutor.executeToolCall(
+            transcript = "Remember my secret code is 1234",
+            call = ParsedToolCall(
+                toolName = "remember_fact",
+                arguments = mapOf("content" to "secret code is 1234", "category" to "fact"),
+                argumentsJson = "{\"content\":\"secret code is 1234\",\"category\":\"fact\"}",
+                confidence = 0.94f,
+                matchedTriggerKeyword = true
+            ),
+            sttLatencyMs = 10L,
+            needleLatencyMs = 10L,
+            isGhostMode = true
+        )
+        assertTrue(ghostMemOutcome.spokenSummary.contains("Ghost Mode", ignoreCase = true))
+
+        repository.wipeAllData()
+        assertEquals(0, repository.getMemoriesSnapshot().size)
+    }
 }

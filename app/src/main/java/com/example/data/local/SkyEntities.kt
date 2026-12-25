@@ -211,3 +211,14 @@ data class DownloadTaskEntity(
     val errorMessage: String? = null,
     val updatedAt: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "memories")
+data class MemoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val content: String,
+    val category: String = "fact", // "fact", "preference", "person", "routine", "general"
+    val source: String = "manual", // "manual" or "assistant"
+    val isEnabled: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)

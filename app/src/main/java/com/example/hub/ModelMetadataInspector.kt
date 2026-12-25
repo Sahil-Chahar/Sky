@@ -125,11 +125,15 @@ object ModelMetadataInspector {
                 fis.read(previewBytes)
                 val asciiPreview = String(previewBytes, Charsets.ISO_8859_1)
 
+                val archValueRegex = Regex("""general\.architecture[\x00-\x20\x01-\x1f]{1,12}([a-zA-Z0-9_-]{2,20})""")
+                val explicitArch = archValueRegex.find(asciiPreview)?.groupValues?.getOrNull(1)?.lowercase()
                 val arch = when {
-                    asciiPreview.contains("llama", ignoreCase = true) -> "llama"
+                    explicitArch != null -> explicitArch
                     asciiPreview.contains("qwen2", ignoreCase = true) -> "qwen2"
+                    asciiPreview.contains("qwen3", ignoreCase = true) -> "qwen3"
                     asciiPreview.contains("gemma", ignoreCase = true) -> "gemma2"
                     asciiPreview.contains("phi3", ignoreCase = true) -> "phi3"
+                    asciiPreview.contains("llama", ignoreCase = true) -> "llama"
                     else -> "llama"
                 }
 
@@ -146,7 +150,7 @@ object ModelMetadataInspector {
                     tensorCount = tensorCount,
                     kvCount = kvCount,
                     architecture = arch,
-                    contextLength = if (arch == "qwen2") 8192 else 4096,
+                    contextLength = if (arch.startsWith("qwen")) 8192 else 4096,
                     quantization = quant,
                     chatTemplate = template
                 )

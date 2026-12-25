@@ -133,6 +133,7 @@ class SkyVoiceInteractionSession(context: Context) :
         super.onDestroy()
     }
 
+    @androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.Q)
     override fun onHandleAssist(state: AssistState) {
         super.onHandleAssist(state)
         val structure = state.assistStructure

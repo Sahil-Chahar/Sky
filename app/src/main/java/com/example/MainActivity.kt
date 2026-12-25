@@ -37,6 +37,7 @@ import com.example.ui.SkyDestination
 import com.example.ui.screens.AboutSkyScreen
 import com.example.ui.screens.GuidedSetupWizardScreen
 import com.example.ui.screens.HomeChatScreen
+import com.example.ui.screens.MemoryScreen
 import com.example.ui.screens.ModelHubScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SkyNavigationDrawerContent
@@ -53,7 +54,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             val settings by viewModel.settings.collectAsState()
@@ -64,7 +67,10 @@ class MainActivity : ComponentActivity() {
                 SkyMainScaffold(
                     viewModel = viewModel,
                     onLaunchVoiceOverlay = {
-                        startActivity(Intent(this, SkyAssistActivity::class.java))
+                        try {
+                            startActivity(Intent(this, SkyAssistActivity::class.java))
+                        } catch (_: Throwable) {
+                        }
                     }
                 )
             }
@@ -73,6 +79,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
@@ -80,14 +87,18 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         val data = intent.data
         if (data != null && data.scheme == "com.sky.assistant" && data.host == "oauth-callback") {
+            intent.data = null
             viewModel.handleOAuthRedirectUri(data)
             viewModel.navigateTo(SkyDestination.MODELS)
         }
         if (intent.action == "com.sky.assistant.ACTION_PRIVATE_CHAT") {
+            intent.action = null
             viewModel.startNewChat(ghost = true)
         }
         val initialPrompt = intent.getStringExtra("initial_prompt")
         if (!initialPrompt.isNullOrBlank()) {
+            intent.removeExtra("initial_prompt")
+            viewModel.navigateTo(SkyDestination.CHAT)
             viewModel.sendUserMessage(initialPrompt)
         }
     }
@@ -106,6 +117,7 @@ fun SkyMainScaffold(
     val sessions by viewModel.sessions.collectAsState()
     val todos by viewModel.todos.collectAsState()
     val notes by viewModel.notes.collectAsState()
+    val memories by viewModel.memories.collectAsState()
     val taskLogs by viewModel.taskLogs.collectAsState()
     val installedModels by viewModel.installedModels.collectAsState()
     val downloadTasks by viewModel.downloadTasks.collectAsState()
@@ -114,11 +126,16 @@ fun SkyMainScaffold(
     val streamingThink by viewModel.streamingThink.collectAsState()
     val streamingTps by viewModel.streamingTokensPerSec.collectAsState()
     val isReplyWarmingUp by viewModel.isReplyWarmingUp.collectAsState()
+    val isPrefillingDraft by viewModel.isPrefillingDraft.collectAsState()
     val thermalBanner by viewModel.thermalBanner.collectAsState()
+    val chatNotice by viewModel.chatNotice.collectAsState()
+    val pendingPermissionFix by viewModel.pendingPermissionFix.collectAsState()
     val isDictating by viewModel.isDictating.collectAsState()
     val pendingTier2Countdown by viewModel.pendingTier2Countdown.collectAsState()
     val semanticResults by viewModel.semanticSearchResults.collectAsState()
     val hubRepos by viewModel.hubRepos.collectAsState()
+    val repoFilesMap by viewModel.repoFilesMap.collectAsState()
+    val loadingRepoIds by viewModel.loadingRepoIds.collectAsState()
     val gatedRepoBanner by viewModel.gatedRepoBanner.collectAsState()
     val hubStatusMessage by viewModel.hubStatusMessage.collectAsState()
     val lastPlaygroundResult by viewModel.lastPlaygroundResult.collectAsState()
@@ -126,7 +143,6 @@ fun SkyMainScaffold(
 
     var isDrawerOpen by remember { mutableStateOf(false) }
 
-    // Reference UI A: Drawer slides in from left while main content scales to 0.95f and dims
     val contentScale by animateFloatAsState(
         targetValue = if (isDrawerOpen) 0.95f else 1.0f,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
@@ -138,7 +154,6 @@ fun SkyMainScaffold(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Main Screen Content with Fade-Through transitions
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -159,20 +174,30 @@ fun SkyMainScaffold(
                         streamingThink = streamingThink,
                         streamingTokensPerSec = streamingTps,
                         isReplyWarmingUp = isReplyWarmingUp,
+                        isPrefillingDraft = isPrefillingDraft,
+                        prefillEnabled = settings.promptPrefillWhileTyping,
                         thermalBanner = thermalBanner,
+                        chatNotice = chatNotice,
+                        pendingPermissionFix = pendingPermissionFix,
                         isDictating = isDictating,
                         pendingTier2Countdown = pendingTier2Countdown,
                         setupWizardCompleted = settings.setupWizardCompleted,
                         onOpenDrawer = { isDrawerOpen = true },
                         onToggleGhostMode = { viewModel.toggleGhostMode() },
+                        onTogglePrefill = { viewModel.togglePromptPrefillWhileTyping() },
+                        onDraftChanged = { viewModel.onDraftPromptChanged(it) },
                         onSendMessage = { viewModel.sendUserMessage(it) },
                         onStopStreaming = { viewModel.stopStreaming() },
                         onRegenerateLast = { viewModel.regenerateLastResponse() },
                         onStartDictation = { cb -> viewModel.startWhistleDictation(cb) },
+                        onDictationNotice = { viewModel.showChatNotice(it) },
+                        onDismissNotice = { viewModel.clearChatNotice() },
+                        onDismissPermissionFix = { viewModel.clearPendingPermissionFix() },
                         onLaunchVoiceOverlay = onLaunchVoiceOverlay,
                         onSwitchActiveReplyModel = { viewModel.setDefaultModel(it) },
                         onOpenModelHub = { viewModel.navigateTo(SkyDestination.MODELS) },
                         onOpenSetupWizard = { viewModel.navigateTo(SkyDestination.SETUP_WIZARD) },
+                        onOpenMemory = { viewModel.navigateTo(SkyDestination.MEMORY) },
                         onUndoTask = { logId, msg -> viewModel.undoTaskByLogId(logId, msg) },
                         onConfirmTier2 = { viewModel.confirmPendingTier2Action() },
                         onCancelTier2 = { viewModel.cancelPendingTier2Action() },
@@ -196,9 +221,24 @@ fun SkyMainScaffold(
                         onReRunM0Spike = { viewModel.runM0NativeSpikeVerification() }
                     )
 
+                    SkyDestination.MEMORY -> MemoryScreen(
+                        memories = memories,
+                        memoryEnabled = settings.memoryEnabled,
+                        onOpenDrawer = { isDrawerOpen = true },
+                        onNavigateBackToChat = { viewModel.navigateTo(SkyDestination.CHAT) },
+                        onToggleMemoryFeature = { viewModel.setMemoryFeatureEnabled(it) },
+                        onAddMemory = { content, cat -> viewModel.addMemory(content, cat) },
+                        onUpdateMemory = { id, content, cat -> viewModel.updateMemory(id, content, cat) },
+                        onToggleMemoryItem = { id, enabled -> viewModel.toggleMemoryItem(id, enabled) },
+                        onDeleteMemory = { viewModel.deleteMemory(it) },
+                        onClearAllMemories = { viewModel.clearAllMemories() }
+                    )
+
                     SkyDestination.MODELS -> ModelHubScreen(
                         settings = settings,
                         hubRepos = hubRepos,
+                        repoFilesMap = repoFilesMap,
+                        loadingRepoIds = loadingRepoIds,
                         installedModels = installedModels,
                         downloadTasks = downloadTasks,
                         gatedRepoBanner = gatedRepoBanner,
@@ -206,6 +246,7 @@ fun SkyMainScaffold(
                         onOpenDrawer = { isDrawerOpen = true },
                         onNavigateBackToChat = { viewModel.navigateTo(SkyDestination.CHAT) },
                         onSearchHub = { q, isTask -> viewModel.searchHuggingFaceHub(q, isTask) },
+                        onLoadRepoFiles = { viewModel.loadRepoFiles(it) },
                         onDownloadStarterPack = { viewModel.downloadStarterPack(true) },
                         onStartDownload = { repo, file -> viewModel.startModelDownload(repo, file) },
                         onFetchRepoUrl = { viewModel.fetchAndDownloadRepoUrl(it) },
@@ -226,6 +267,8 @@ fun SkyMainScaffold(
                         onNavigateBackToChat = { viewModel.navigateTo(SkyDestination.CHAT) },
                         onUpdateSettings = { viewModel.updateSettings(it) },
                         onSelectDefaultModel = { viewModel.setDefaultModel(it) },
+                        onOpenModelHub = { viewModel.navigateTo(SkyDestination.MODELS) },
+                        onOpenMemory = { viewModel.navigateTo(SkyDestination.MEMORY) },
                         onOpenSetupWizard = { viewModel.navigateTo(SkyDestination.SETUP_WIZARD) },
                         onOpenPlayground = { viewModel.navigateTo(SkyDestination.PLAYGROUND) },
                         onWipeAllData = { viewModel.wipeAllAppData() }
@@ -252,7 +295,6 @@ fun SkyMainScaffold(
             }
         }
 
-        // Dim Scrim when Drawer is Open
         AnimatedVisibility(
             visible = isDrawerOpen,
             enter = fadeIn(),
@@ -271,7 +313,6 @@ fun SkyMainScaffold(
             )
         }
 
-        // Left Slide-In Drawer
         AnimatedVisibility(
             visible = isDrawerOpen,
             enter = slideInHorizontally { -it } + fadeIn(),
@@ -282,6 +323,7 @@ fun SkyMainScaffold(
                 sessions = sessions,
                 activeSessionId = activeSessionId,
                 semanticResults = semanticResults,
+                memoryCount = memories.size,
                 onNavigate = { dest ->
                     isDrawerOpen = false
                     viewModel.navigateTo(dest)

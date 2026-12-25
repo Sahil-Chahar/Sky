@@ -9,12 +9,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.SkyApplication
-import com.example.assistant.AudioVadRecorder
 import com.example.assistant.SkyAccessibilityService
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatSessionEntity
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.local.InstalledModelEntity
+import com.example.data.local.MemoryEntity
 import com.example.data.local.ModelRoleSlot
 import com.example.data.local.NoteEntity
 import com.example.data.local.SkySettingsState
@@ -25,28 +25,32 @@ import com.example.engine.EmbeddingJob
 import com.example.engine.LlamaNativeBridge
 import com.example.engine.M0NativeSpikeReport
 import com.example.engine.PlaygroundRunResult
+import com.example.engine.SkySpeechToText
+import com.example.engine.SttOutcome
 import com.example.hub.HubApiResult
 import com.example.hub.HubModelFile
 import com.example.hub.HubRepoItem
 import com.example.tools.ParsedToolCall
 import com.example.tools.RouteAction
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class SkyDestination(val title: String) {
     CHAT("Chat"),
     TASKS("Tasks"),
+    MEMORY("Memory"),
     MODELS("Models"),
     SETTINGS("Settings"),
     SETUP_WIZARD("Setup Wizard"),
@@ -83,16 +87,16 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
 
     private val _ghostMessages = MutableStateFlow<List<ChatMessageEntity>>(emptyList())
 
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    val activeMessages: StateFlow<List<ChatMessageEntity>> = _activeSessionId
-        .flatMapLatest { id ->
-            if (_isGhostMode.value || id == null || id <= 0L) {
-                _ghostMessages
-            } else {
-                repository.observeMessages(id)
-            }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val activeMessages: StateFlow<List<ChatMessageEntity>> = combine(_activeSessionId, _isGhostMode) { id, ghost ->
+        id to ghost
+    }.flatMapLatest { (id, ghost) ->
+        if (ghost || id == null || id <= 0L) {
+            _ghostMessages
+        } else {
+            repository.observeMessages(id)
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val sessions: StateFlow<List<ChatSessionEntity>> = repository.sessionsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -101,6 +105,9 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val notes: StateFlow<List<NoteEntity>> = repository.notesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val memories: StateFlow<List<MemoryEntity>> = repository.memoriesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val taskLogs: StateFlow<List<TaskExecutionLogEntity>> = repository.taskLogsFlow
@@ -128,8 +135,17 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
     private val _isReplyWarmingUp = MutableStateFlow(false)
     val isReplyWarmingUp: StateFlow<Boolean> = _isReplyWarmingUp.asStateFlow()
 
+    private val _isPrefillingDraft = MutableStateFlow(false)
+    val isPrefillingDraft: StateFlow<Boolean> = _isPrefillingDraft.asStateFlow()
+
     private val _thermalBanner = MutableStateFlow<String?>(null)
     val thermalBanner: StateFlow<String?> = _thermalBanner.asStateFlow()
+
+    private val _chatNotice = MutableStateFlow<String?>(null)
+    val chatNotice: StateFlow<String?> = _chatNotice.asStateFlow()
+
+    private val _pendingPermissionFix = MutableStateFlow<String?>(null)
+    val pendingPermissionFix: StateFlow<String?> = _pendingPermissionFix.asStateFlow()
 
     // Dictation state
     private val _isDictating = MutableStateFlow(false)
@@ -154,6 +170,12 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
     private val _hubLoading = MutableStateFlow(false)
     val hubLoading: StateFlow<Boolean> = _hubLoading.asStateFlow()
 
+    private val _repoFilesMap = MutableStateFlow<Map<String, List<HubModelFile>>>(emptyMap())
+    val repoFilesMap: StateFlow<Map<String, List<HubModelFile>>> = _repoFilesMap.asStateFlow()
+
+    private val _loadingRepoIds = MutableStateFlow<Set<String>>(emptySet())
+    val loadingRepoIds: StateFlow<Set<String>> = _loadingRepoIds.asStateFlow()
+
     private val _gatedRepoBanner = MutableStateFlow<Pair<String, String>?>(null)
     val gatedRepoBanner: StateFlow<Pair<String, String>?> = _gatedRepoBanner.asStateFlow()
 
@@ -168,6 +190,7 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
     val m0SpikeReport: StateFlow<M0NativeSpikeReport?> = _m0SpikeReport.asStateFlow()
 
     private var activeGenerationJob: Job? = null
+    private var draftPrefillJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -184,10 +207,66 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
         _currentDestination.value = destination
     }
 
+    fun clearChatNotice() {
+        _chatNotice.value = null
+    }
+
+    fun clearPendingPermissionFix() {
+        _pendingPermissionFix.value = null
+    }
+
+    fun showChatNotice(message: String) {
+        _chatNotice.value = message
+    }
+
+    fun togglePromptPrefillWhileTyping() {
+        val next = !settings.value.promptPrefillWhileTyping
+        encryptedPrefs.updateSettings { it.copy(promptPrefillWhileTyping = next) }
+        if (!next) {
+            draftPrefillJob?.cancel()
+            LlamaNativeBridge.cancelPrefillOnly()
+            _isPrefillingDraft.value = false
+        }
+        _chatNotice.value = if (next) {
+            "Live prompt processing ON (faster first token)"
+        } else {
+            "Live prompt processing OFF"
+        }
+    }
+
+    fun onDraftPromptChanged(draft: String) {
+        draftPrefillJob?.cancel()
+        if (!settings.value.promptPrefillWhileTyping || _isStreaming.value) {
+            LlamaNativeBridge.cancelPrefillOnly()
+            return
+        }
+        val trimmed = draft.trim()
+        if (trimmed.length < 3) return
+        draftPrefillJob = viewModelScope.launch {
+            delay(350L)
+            if (_isStreaming.value || !settings.value.promptPrefillWhileTyping) return@launch
+            val ghost = _isGhostMode.value
+            val sid = _activeSessionId.value
+            val history = if (ghost || sid == null || sid <= 0L) {
+                _ghostMessages.value
+            } else {
+                repository.getMessagesSnapshot(sid)
+            }
+            broker.prefillDraftForQuery(
+                history = history,
+                draftPrompt = trimmed,
+                isGhostMode = ghost,
+                onStateChanged = { active -> _isPrefillingDraft.value = active }
+            )
+        }
+    }
+
     fun toggleGhostMode() {
         val next = !_isGhostMode.value
         _isGhostMode.value = next
         _ghostMessages.value = emptyList()
+        _pendingPermissionFix.value = null
+        LlamaNativeBridge.resetCache()
         if (next) {
             _activeSessionId.value = -1L
         } else {
@@ -196,16 +275,22 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
     }
 
     fun startNewChat(ghost: Boolean = _isGhostMode.value) {
+        draftPrefillJob?.cancel()
         _isGhostMode.value = ghost
         _ghostMessages.value = emptyList()
+        _pendingPermissionFix.value = null
         _activeSessionId.value = if (ghost) -1L else null
         _currentDestination.value = SkyDestination.CHAT
+        LlamaNativeBridge.resetCache()
     }
 
     fun selectSession(sessionId: Long) {
+        draftPrefillJob?.cancel()
         _isGhostMode.value = false
+        _pendingPermissionFix.value = null
         _activeSessionId.value = sessionId
         _currentDestination.value = SkyDestination.CHAT
+        LlamaNativeBridge.resetCache()
     }
 
     fun renameSession(sessionId: Long, newTitle: String) {
@@ -225,6 +310,7 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
             repository.deleteSession(sessionId)
             if (_activeSessionId.value == sessionId) {
                 _activeSessionId.value = null
+                LlamaNativeBridge.resetCache()
             }
         }
     }
@@ -248,12 +334,18 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
     fun sendUserMessage(
         rawText: String,
         forceScreenContextMode: Boolean = false,
-        screenContextText: String? = null
+        screenContextText: String? = null,
+        skipUserMessageInsert: Boolean = false
     ) {
         val text = rawText.trim()
         if (text.isEmpty()) return
 
+        draftPrefillJob?.cancel()
+        _isPrefillingDraft.value = false
+        _pendingPermissionFix.value = null
+        _chatNotice.value = null
         activeGenerationJob?.cancel()
+
         activeGenerationJob = viewModelScope.launch {
             val ghost = _isGhostMode.value
             val sessionId = if (ghost) {
@@ -268,29 +360,29 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
                 ensured
             }
 
-            val userMsg = ChatMessageEntity(
-                id = System.currentTimeMillis(),
-                sessionId = sessionId,
-                role = "user",
-                content = text
-            )
-
-            if (ghost) {
-                _ghostMessages.value = _ghostMessages.value + userMsg
-            } else {
-                val savedId = repository.saveMessage(userMsg.copy(id = 0L), isGhostMode = false)
-                broker.embeddingQueue.enqueue(
-                    EmbeddingJob(
-                        sourceType = "MESSAGE",
-                        sourceId = savedId,
-                        sessionId = sessionId,
-                        text = text,
-                        isGhostMode = false
-                    )
+            if (!skipUserMessageInsert) {
+                val userMsg = ChatMessageEntity(
+                    id = System.currentTimeMillis(),
+                    sessionId = sessionId,
+                    role = "user",
+                    content = text
                 )
+                if (ghost) {
+                    _ghostMessages.value = _ghostMessages.value + userMsg
+                } else {
+                    val savedId = repository.saveMessage(userMsg.copy(id = 0L), isGhostMode = false)
+                    broker.embeddingQueue.enqueue(
+                        EmbeddingJob(
+                            sourceType = "MESSAGE",
+                            sourceId = savedId,
+                            sessionId = sessionId,
+                            text = text,
+                            isGhostMode = false
+                        )
+                    )
+                }
             }
 
-            // Route through Needle 3 unless screen context mode forces tools disabled
             val routeRes = broker.processVoiceOrTextCommand(
                 pcm16kMono = null,
                 textInput = text,
@@ -303,6 +395,9 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
             when (val action = routeRes.routeAction) {
                 is RouteAction.ExecuteImmediately -> {
                     val outcome = routeRes.executionOutcome
+                    if (!outcome?.missingPermissionFixAction.isNullOrBlank()) {
+                        _pendingPermissionFix.value = outcome?.missingPermissionFixAction
+                    }
                     val toolMsg = ChatMessageEntity(
                         id = System.currentTimeMillis() + 1L,
                         sessionId = sessionId,
@@ -362,7 +457,8 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
                         broker.streamReplyForQuery(
                             history = historySnapshot,
                             userPrompt = text,
-                            screenContextSnippet = screenContextText
+                            screenContextSnippet = screenContextText,
+                            isGhostMode = ghost
                         ).collect { chunk ->
                             _isReplyWarmingUp.value = chunk.isWarmingUp
                             _streamingContent.value = chunk.accumulatedContent
@@ -371,8 +467,6 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
                             _thermalBanner.value = chunk.thermalWarning
                         }
                     } finally {
-                        // Runs on normal completion AND when Stop / a new message cancels this job,
-                        // so a partially generated answer is kept instead of vanishing.
                         withContext(NonCancellable) {
                             persistStreamedReply(sessionId, ghost)
                         }
@@ -406,7 +500,6 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
                 assistantMsg.copy(id = 0L),
                 isGhostMode = false
             )
-            // Engine error notices are shown to the user but never embedded / searched.
             if (!finalReply.startsWith(LlamaNativeBridge.ERROR_PREFIX)) {
                 broker.embeddingQueue.enqueue(
                     EmbeddingJob(
@@ -469,6 +562,9 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
                 needleLatencyMs = pending.needleMs,
                 isGhostMode = ghost
             )
+            if (!outcome.missingPermissionFixAction.isNullOrBlank()) {
+                _pendingPermissionFix.value = outcome.missingPermissionFixAction
+            }
             val sid = sessionIdOverride ?: -1L
             val toolMsg = ChatMessageEntity(
                 id = System.currentTimeMillis(),
@@ -499,7 +595,18 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
     fun regenerateLastResponse() {
         val msgs = activeMessages.value
         val lastUser = msgs.lastOrNull { it.role == "user" } ?: return
-        sendUserMessage(lastUser.content)
+        viewModelScope.launch {
+            val ghost = _isGhostMode.value
+            val lastMsg = msgs.lastOrNull()
+            if (lastMsg != null && lastMsg.role == "assistant") {
+                if (ghost) {
+                    _ghostMessages.value = _ghostMessages.value.dropLast(1)
+                } else {
+                    repository.deleteMessage(lastMsg.id)
+                }
+            }
+            sendUserMessage(lastUser.content, skipUserMessageInsert = true)
+        }
     }
 
     fun startWhistleDictation(onTranscribed: (String) -> Unit) {
@@ -507,21 +614,28 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
         viewModelScope.launch {
             _isDictating.value = true
             try {
-                val outcome = com.example.engine.SkySpeechToText(app).listenOnce(
-                    onRms = { _dictationRms.value = it }
-                )
-                if (outcome is com.example.engine.SttOutcome.Text && outcome.text.isNotBlank()) {
-                    onTranscribed(outcome.text)
+                when (val outcome = SkySpeechToText(app).listenOnce(onRms = { _dictationRms.value = it })) {
+                    is SttOutcome.Text -> {
+                        if (outcome.text.isNotBlank()) onTranscribed(outcome.text)
+                    }
+                    SttOutcome.NoSpeech -> {
+                        _chatNotice.value = "Didn't catch any speech. Try again."
+                    }
+                    is SttOutcome.Failure -> {
+                        _chatNotice.value = outcome.message
+                    }
                 }
             } finally {
                 _isDictating.value = false
+                _dictationRms.value = 0f
             }
         }
     }
 
     fun undoTaskByLogId(logId: Long, messageToUpdate: ChatMessageEntity? = null) {
         viewModelScope.launch {
-            broker.taskExecutor.undoExecutedTask(logId)
+            val msg = broker.taskExecutor.undoExecutedTask(logId)
+            _chatNotice.value = msg
             if (messageToUpdate != null) {
                 repository.updateMessage(
                     messageToUpdate.copy(isUndone = true),
@@ -577,6 +691,58 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
         }
     }
 
+    // --- Persistent Memories ---
+    fun setMemoryFeatureEnabled(enabled: Boolean) {
+        encryptedPrefs.updateSettings { it.copy(memoryEnabled = enabled) }
+        LlamaNativeBridge.resetCache()
+    }
+
+    fun addMemory(content: String, category: String) {
+        if (content.isBlank()) return
+        viewModelScope.launch {
+            val id = repository.addMemory(content, category, source = "manual")
+            broker.embeddingQueue.enqueue(
+                EmbeddingJob(
+                    sourceType = "MEMORY",
+                    sourceId = id,
+                    sessionId = null,
+                    text = content,
+                    isGhostMode = false
+                )
+            )
+            LlamaNativeBridge.resetCache()
+        }
+    }
+
+    fun updateMemory(id: Long, content: String, category: String) {
+        if (content.isBlank()) return
+        viewModelScope.launch {
+            repository.updateMemory(id, content, category)
+            LlamaNativeBridge.resetCache()
+        }
+    }
+
+    fun toggleMemoryItem(id: Long, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setMemoryEnabled(id, enabled)
+            LlamaNativeBridge.resetCache()
+        }
+    }
+
+    fun deleteMemory(id: Long) {
+        viewModelScope.launch {
+            repository.deleteMemory(id)
+            LlamaNativeBridge.resetCache()
+        }
+    }
+
+    fun clearAllMemories() {
+        viewModelScope.launch {
+            repository.clearAllMemories()
+            LlamaNativeBridge.resetCache()
+        }
+    }
+
     // --- Playground & M0 Native Spike ---
     fun runPlaygroundCommand(input: String, executeIfMatched: Boolean) {
         viewModelScope.launch {
@@ -603,6 +769,7 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
         viewModelScope.launch {
             _hubLoading.value = true
             _gatedRepoBanner.value = null
+            _hubStatusMessage.value = null
             val token = encryptedPrefs.getHfToken().takeIf { it.isNotBlank() }
             when (val res = hubClient.searchHubModels(query, isTaskSpeechTab, token)) {
                 is HubApiResult.Success -> _hubRepos.value = res.data
@@ -617,9 +784,33 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
         }
     }
 
+    fun loadRepoFiles(repoId: String) {
+        if (repoId in _loadingRepoIds.value) return
+        viewModelScope.launch {
+            _loadingRepoIds.value = _loadingRepoIds.value + repoId
+            _gatedRepoBanner.value = null
+            val token = encryptedPrefs.getHfToken().takeIf { it.isNotBlank() }
+            when (val res = hubClient.fetchRepoFiles(repoId, token)) {
+                is HubApiResult.Success -> {
+                    _repoFilesMap.value = _repoFilesMap.value + (repoId to res.data)
+                    if (res.data.isEmpty()) {
+                        _hubStatusMessage.value = "No .gguf or .cact files found in $repoId"
+                    }
+                }
+                is HubApiResult.GatedRepoError -> {
+                    _gatedRepoBanner.value = res.repoId to res.licenseUrl
+                }
+                is HubApiResult.NetworkError -> {
+                    _hubStatusMessage.value = res.message
+                }
+            }
+            _loadingRepoIds.value = _loadingRepoIds.value - repoId
+        }
+    }
+
     fun downloadStarterPack(includeSmolLm2: Boolean = true) {
         downloadManager.downloadStarterPack(includeSmolLm2)
-        _hubStatusMessage.value = "Downloading Starter Pack (Needle 3 + Whistle + SmolLM2 360M)…"
+        _hubStatusMessage.value = "Downloading SmolLM2 360M Instruct Q8_0 (~368 MB)…"
     }
 
     fun startModelDownload(repo: HubRepoItem, file: HubModelFile) {
@@ -638,9 +829,11 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
         if (clean.isBlank()) return
         viewModelScope.launch {
             _hubLoading.value = true
+            _gatedRepoBanner.value = null
             val token = encryptedPrefs.getHfToken().takeIf { it.isNotBlank() }
             when (val res = hubClient.fetchRepoFiles(clean, token)) {
                 is HubApiResult.Success -> {
+                    _repoFilesMap.value = _repoFilesMap.value + (clean to res.data)
                     val primaryFile = res.data.firstOrNull()
                     if (primaryFile != null) {
                         val slot = com.example.hub.ModelMetadataInspector.inferRoleSlot(
@@ -653,7 +846,7 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
                             roleSlot = slot,
                             file = primaryFile
                         )
-                        _hubStatusMessage.value = "Queued ${primaryFile.fileName} from $clean"
+                        _hubStatusMessage.value = "Queued ${primaryFile.fileName} (${primaryFile.quantization}) from $clean"
                     } else {
                         _hubStatusMessage.value = "No .gguf or .cact files found in $clean"
                     }
@@ -687,12 +880,14 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
         val slot = ModelRoleSlot.entries.find { it.id == model.roleSlot } ?: ModelRoleSlot.REPLY
         viewModelScope.launch {
             repository.setDefaultModelForRole(model.modelId, slot)
+            LlamaNativeBridge.resetCache()
         }
     }
 
     fun deleteInstalledModel(model: InstalledModelEntity) {
         viewModelScope.launch {
             repository.deleteInstalledModel(model)
+            LlamaNativeBridge.unloadModel()
         }
     }
 
@@ -705,9 +900,18 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
                 return@launch
             }
             val whoAmI = hubClient.verifyTokenWhoAmI(clean)
-            val username = whoAmI.getOrDefault("hf_authenticated")
-            encryptedPrefs.saveHfToken(clean, username)
-            _hubStatusMessage.value = "Signed in to Hugging Face as @$username (Keystore encrypted)"
+            whoAmI.onSuccess { username ->
+                encryptedPrefs.saveHfToken(clean, username)
+                _hubStatusMessage.value = "Signed in to Hugging Face as @$username (Keystore encrypted)"
+            }.onFailure { err ->
+                val msg = err.message ?: "Token verification failed"
+                if (msg.contains("HTTP 401") || msg.contains("HTTP 403")) {
+                    _hubStatusMessage.value = "Invalid Hugging Face token: $msg"
+                } else {
+                    encryptedPrefs.saveHfToken(clean, "")
+                    _hubStatusMessage.value = "Token saved locally (couldn't verify online: $msg)"
+                }
+            }
         }
     }
 
@@ -746,7 +950,17 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
 
     // --- Settings & Wipe All Data ---
     fun updateSettings(transform: (SkySettingsState) -> SkySettingsState) {
+        val before = settings.value
         encryptedPrefs.updateSettings(transform)
+        val after = settings.value
+        if (before.promptPrefillWhileTyping && !after.promptPrefillWhileTyping) {
+            draftPrefillJob?.cancel()
+            LlamaNativeBridge.cancelPrefillOnly()
+            _isPrefillingDraft.value = false
+        }
+        if (before.memoryEnabled != after.memoryEnabled) {
+            LlamaNativeBridge.resetCache()
+        }
     }
 
     fun wipeAllAppData() {
@@ -756,6 +970,7 @@ class SkyAppViewModel(private val app: SkyApplication) : ViewModel() {
             encryptedPrefs.wipeAllPreferences()
             _ghostMessages.value = emptyList()
             _activeSessionId.value = null
+            _pendingPermissionFix.value = null
             broker.ensureDefaultModelsBootstrapped()
         }
     }
