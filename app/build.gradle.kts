@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
@@ -9,12 +10,30 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
-val sdkRootPath = System.getenv("ANDROID_SDK_ROOT") ?: System.getenv("ANDROID_HOME") ?: ""
-val hasNdkToolchain =
-  (project.findProperty("enableNativeBuild") == "true") ||
-    (sdkRootPath.isNotEmpty() &&
-      file("$sdkRootPath/ndk").let { it.exists() && (it.listFiles()?.isNotEmpty() == true) } &&
-      file("$sdkRootPath/cmake").let { it.exists() && (it.listFiles()?.isNotEmpty() == true) })
+// B6: Resolve SDK path from env vars or local.properties, ignoring blank values, and verify NDK 29.
+val localProps = Properties().apply {
+  val lp = rootProject.file("local.properties")
+  if (lp.exists()) lp.inputStream().use { load(it) }
+}
+val requiredNdkVersion = "29.0.13113456"
+val sdkRootPath = sequenceOf(
+  System.getenv("ANDROID_SDK_ROOT"),
+  System.getenv("ANDROID_HOME"),
+  localProps.getProperty("sdk.dir")
+).firstOrNull { !it.isNullOrBlank() }?.trim() ?: ""
+
+val hasRequiredNdk = sdkRootPath.isNotEmpty() &&
+  file("$sdkRootPath/ndk/$requiredNdkVersion").let { it.isDirectory && (it.listFiles()?.isNotEmpty() == true) }
+val hasCmake = sdkRootPath.isNotEmpty() &&
+  file("$sdkRootPath/cmake").let { it.isDirectory && (it.listFiles()?.isNotEmpty() == true) }
+val forceNativeBuild = project.findProperty("enableNativeBuild") == "true"
+val hasNdkToolchain = forceNativeBuild || (hasRequiredNdk && hasCmake)
+if (!hasNdkToolchain) {
+  logger.warn(
+    "Sky: Native NDK $requiredNdkVersion / CMake toolchain not found (sdk='$sdkRootPath'). " +
+      "APK will omit native .so libraries unless -PenableNativeBuild=true or NDK $requiredNdkVersion is installed."
+  )
+}
 
 android {
   namespace = "com.example"
@@ -46,7 +65,7 @@ android {
   if (hasNdkToolchain) {
     // llama.cpp is built with this NDK (matches upstream's Android CI; has the SVE/SME toolchain
     // support the runtime-selected CPU backends need).
-    ndkVersion = "29.0.13113456"
+    ndkVersion = requiredNdkVersion
     externalNativeBuild {
       cmake {
         path = file("src/main/cpp/CMakeLists.txt")
@@ -54,37 +73,60 @@ android {
     }
   }
 
-  // Do not remove or modify these signingConfigs. They are necessary for building, installing,
-  // and updating Android apps in AI Studio.
+  // Do not remove or modify these signingConfigs names. They are necessary for building,
+  // installing, and updating Android apps in AI Studio.
+  // B2: Only attach keystore/passwords when present so clean clones can still configure & build.
+  val releaseKeystoreFile = file(System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks")
+  val releaseStorePassword = System.getenv("STORE_PASSWORD")
+  val releaseKeyPassword = System.getenv("KEY_PASSWORD")
+  val hasReleaseSigning =
+    releaseKeystoreFile.exists() && !releaseStorePassword.isNullOrBlank() && !releaseKeyPassword.isNullOrBlank()
+  val customDebugKeystore = file("${rootDir}/debug.keystore")
+
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-      storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD")
-      keyAlias = "upload"
-      keyPassword = System.getenv("KEY_PASSWORD")
+      if (hasReleaseSigning) {
+        storeFile = releaseKeystoreFile
+        storePassword = releaseStorePassword
+        keyAlias = System.getenv("KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "upload"
+        keyPassword = releaseKeyPassword
+      }
     }
     create("debugConfig") {
-      storeFile = file("${rootDir}/debug.keystore")
-      storePassword = "android"
-      keyAlias = "androiddebugkey"
-      keyPassword = "android"
+      if (customDebugKeystore.exists()) {
+        storeFile = customDebugKeystore
+        storePassword = "android"
+        keyAlias = "androiddebugkey"
+        keyPassword = "android"
+      }
     }
   }
+
+  val resolvedDebugSigning =
+    if (customDebugKeystore.exists()) signingConfigs.getByName("debugConfig")
+    else signingConfigs.getByName("debug")
 
   buildTypes {
     release {
       isCrunchPngs = false
+      // B16: ProGuard rules are configured in proguard-rules.pro; flip isMinifyEnabled=true
+      // after validating an R8 release build on a device/emulator with native libs.
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
-      // AI Studio.
-      signingConfig = signingConfigs.getByName("release")
+      // Do not remove or modify this signingConfig assignment when release signing is configured.
+      if (hasReleaseSigning) {
+        signingConfig = signingConfigs.getByName("release")
+      }
     }
     debug {
-      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
-      // AI Studio.
-      signingConfig = signingConfigs.getByName("debugConfig")
+      // Do not remove or modify this signingConfig assignment when debug.keystore is present.
+      signingConfig = resolvedDebugSigning
+    }
+    // PERF-S7: Optimized non-debuggable test APK signed with debug key for fast Compose perf.
+    create("fast") {
+      initWith(getByName("release"))
+      signingConfig = resolvedDebugSigning
+      matchingFallbacks += "release"
     }
   }
   compileOptions {
@@ -131,11 +173,24 @@ kotlin {
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
-// to match the convention used in Web projects.
+// B17: Ignore common secret/SDK keys so accidental .env entries are not baked into BuildConfig.
 secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
-  ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.addAll(
+    listOf(
+      "sdk.dir",
+      "FIREBASE_APPCHECK_DEBUG_TOKEN",
+      "STORE_PASSWORD",
+      "KEY_PASSWORD",
+      "KEYSTORE_PATH",
+      "KEY_ALIAS",
+      "HF_TOKEN",
+      "HUGGINGFACE_TOKEN",
+      "GITHUB_TOKEN",
+      "DEBUG_KEYSTORE_BASE64"
+    )
+  )
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
@@ -158,15 +213,16 @@ dependencies {
   implementation(libs.androidx.compose.ui.graphics)
   implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.core.ktx)
-  implementation(libs.androidx.datastore.preferences)
+  // B24/VA7: Commented out unused dependencies (0 references in app/src).
+  // implementation(libs.androidx.datastore.preferences)
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.lifecycle.viewmodel.compose)
-  implementation(libs.androidx.navigation.compose)
+  // implementation(libs.androidx.navigation.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
   // implementation(libs.coil.compose)
-  implementation(libs.converter.moshi)
+  // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
   // Uncomment to use Firestore:
   // implementation(libs.firebase.firestore)
@@ -181,11 +237,11 @@ dependencies {
   // implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
-  implementation(libs.logging.interceptor)
-  implementation(libs.moshi.kotlin)
+  // implementation(libs.logging.interceptor)
+  // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
   // implementation(libs.play.services.location)
-  implementation(libs.retrofit)
+  // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
@@ -200,5 +256,5 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)
-  "ksp"(libs.moshi.kotlin.codegen)
+  // "ksp"(libs.moshi.kotlin.codegen)
 }

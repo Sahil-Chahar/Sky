@@ -7,6 +7,17 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.sqrt
 
+/** Truncates [this] to at most [maxChars] UTF-16 code units without splitting a surrogate pair. */
+fun String.safeTake(maxChars: Int): String {
+    if (maxChars <= 0) return ""
+    if (length <= maxChars) return this
+    var end = maxChars
+    if (end > 0 && Character.isHighSurrogate(this[end - 1])) {
+        end -= 1
+    }
+    return substring(0, end)
+}
+
 enum class ModelRoleSlot(val id: String, val displayName: String) {
     TASK("task", "Task Model (.cact)"),
     SPEECH("speech", "Speech STT (.cact)"),
@@ -29,7 +40,10 @@ data class ChatSessionEntity(
 
 @Entity(
     tableName = "chat_messages",
-    indices = [Index("sessionId")]
+    indices = [
+        Index("sessionId"),
+        Index(value = ["sessionId", "timestamp"])
+    ]
 )
 data class ChatMessageEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
@@ -53,11 +67,14 @@ data class ChatMessageEntity(
  */
 @Entity(
     tableName = "embeddings",
-    indices = [Index(value = ["sourceType", "sourceId"], unique = true)]
+    indices = [
+        Index(value = ["sourceType", "sourceId"], unique = true),
+        Index("sessionId")
+    ]
 )
 data class EmbeddingEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
-    val sourceType: String, // "MESSAGE" or "NOTE"
+    val sourceType: String, // "MESSAGE", "NOTE", or "MEMORY"
     val sourceId: Long,
     val sessionId: Long? = null,
     val textPreview: String,
@@ -68,7 +85,8 @@ data class EmbeddingEntity(
     val createdAt: Long = System.currentTimeMillis()
 ) {
     fun toFloatArray(): FloatArray {
-        val count = vectorBlob.size / 4
+        val blobCount = vectorBlob.size / 4
+        val count = if (dimension > 0) minOf(blobCount, dimension) else blobCount
         val out = FloatArray(count)
         val buf = ByteBuffer.wrap(vectorBlob).order(ByteOrder.LITTLE_ENDIAN)
         for (i in 0 until count) {
@@ -83,8 +101,12 @@ data class EmbeddingEntity(
         return id == other.id &&
             sourceType == other.sourceType &&
             sourceId == other.sourceId &&
+            sessionId == other.sessionId &&
+            textPreview == other.textPreview &&
             modelId == other.modelId &&
             modelVersion == other.modelVersion &&
+            dimension == other.dimension &&
+            createdAt == other.createdAt &&
             vectorBlob.contentEquals(other.vectorBlob)
     }
 
@@ -92,11 +114,19 @@ data class EmbeddingEntity(
         var result = id.hashCode()
         result = 31 * result + sourceType.hashCode()
         result = 31 * result + sourceId.hashCode()
+        result = 31 * result + (sessionId?.hashCode() ?: 0)
+        result = 31 * result + textPreview.hashCode()
+        result = 31 * result + modelId.hashCode()
+        result = 31 * result + modelVersion
+        result = 31 * result + dimension
+        result = 31 * result + createdAt.hashCode()
         result = 31 * result + vectorBlob.contentHashCode()
         return result
     }
 
     companion object {
+        const val MAX_EMBEDDING_DIM = 4096
+
         fun fromFloatArray(
             sourceType: String,
             sourceId: Long,
@@ -106,15 +136,18 @@ data class EmbeddingEntity(
             modelVersion: Int,
             vector: FloatArray
         ): EmbeddingEntity {
+            require(vector.size <= MAX_EMBEDDING_DIM) {
+                "Embedding dimension ${vector.size} exceeds max $MAX_EMBEDDING_DIM"
+            }
             val buf = ByteBuffer.allocate(vector.size * 4).order(ByteOrder.LITTLE_ENDIAN)
             for (v in vector) {
-                buf.putFloat(v)
+                buf.putFloat(if (v.isFinite()) v else 0f)
             }
             return EmbeddingEntity(
                 sourceType = sourceType,
                 sourceId = sourceId,
                 sessionId = sessionId,
-                textPreview = textPreview.take(240),
+                textPreview = textPreview.safeTake(240),
                 modelId = modelId,
                 modelVersion = modelVersion,
                 dimension = vector.size,
@@ -123,18 +156,26 @@ data class EmbeddingEntity(
         }
 
         fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
-            val n = minOf(a.size, b.size)
-            if (n == 0) return 0f
-            var dot = 0f
-            var na = 0f
-            var nb = 0f
-            for (i in 0 until n) {
-                dot += a[i] * b[i]
-                na += a[i] * a[i]
-                nb += b[i] * b[i]
+            if (a.isEmpty() || b.isEmpty() || a.size != b.size) return 0f
+            var dot = 0.0
+            var na = 0.0
+            var nb = 0.0
+            for (i in a.indices) {
+                val va = a[i].toDouble()
+                val vb = b[i].toDouble()
+                if (!va.isFinite() || !vb.isFinite()) return 0f
+                dot += va * vb
+                na += va * va
+                nb += vb * vb
             }
-            val denom = sqrt(na * nb)
-            return if (denom > 1e-8f) (dot / denom) else 0f
+            val normA = sqrt(na)
+            val normB = sqrt(nb)
+            val denom = normA * normB
+            return if (denom > 1e-12 && denom.isFinite()) {
+                (dot / denom).toFloat().coerceIn(-1f, 1f)
+            } else {
+                0f
+            }
         }
     }
 }

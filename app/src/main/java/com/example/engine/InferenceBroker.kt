@@ -2,6 +2,7 @@ package com.example.engine
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.util.Log
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.InstalledModelEntity
 import com.example.data.local.ModelRoleSlot
@@ -12,11 +13,14 @@ import com.example.tools.RouteAction
 import com.example.tools.SkyTaskExecutor
 import com.example.tools.SkyToolCatalog
 import com.example.tools.TaskExecutionOutcome
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -27,7 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 data class EmbeddingJob(
-    val sourceType: String, // "MESSAGE" or "NOTE"
+    val sourceType: String, // "MESSAGE", "NOTE", or "MEMORY"
     val sourceId: Long,
     val sessionId: Long?,
     val text: String,
@@ -63,111 +67,149 @@ data class PlaygroundRunResult(
  * Chunked Non-Preemptible `needle_embed` Queue running on the dedicated single-thread
  * native executor.
  *
- * Because a blocking JNI call cannot be cancelled mid-call, each job embeds a single item
- * (`1 message` or `1 note`) and checks [isVoiceSessionActive] before starting the next item.
- * While a voice session (`Listening`/`Thinking`) is active, **no new embedding jobs start**.
+ * Uses a refcounted active voice session counter (I5/A25), bounded deduplicated queue (I19),
+ * Room persistence off the native thread (I14), and full exception handling (I3).
  */
 class ChunkedEmbeddingQueue(
     private val singleThreadDispatcher: CoroutineDispatcher,
     private val embedFn: (String) -> FloatArray,
     private val onPersistEmbedding: suspend (EmbeddingJob, FloatArray) -> Unit
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + singleThreadDispatcher)
+    private val handler = CoroutineExceptionHandler { _, t ->
+        Log.e(TAG, "Unhandled embedding queue error", t)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + singleThreadDispatcher + handler)
     private val pendingQueue = ArrayDeque<EmbeddingJob>()
     private val queueLock = Any()
-    private val isVoiceSessionActive = AtomicBoolean(false)
+    private val activeVoiceSessions = AtomicInteger(0)
     private val isWorkerRunning = AtomicBoolean(false)
     val startedJobsDuringActiveVoiceSession = AtomicInteger(0)
     val completedJobsCount = AtomicInteger(0)
 
     fun setVoiceSessionActive(active: Boolean) {
-        val wasActive = isVoiceSessionActive.getAndSet(active)
-        if (wasActive && !active) {
-            scheduleDrainIfIdle()
+        if (active) {
+            activeVoiceSessions.incrementAndGet()
+        } else {
+            val remaining = activeVoiceSessions.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
+            if (remaining == 0) {
+                scheduleDrainIfIdle()
+            }
         }
     }
 
-    fun isVoiceActive(): Boolean = isVoiceSessionActive.get()
+    fun isVoiceActive(): Boolean = activeVoiceSessions.get() > 0
 
     fun enqueue(job: EmbeddingJob) {
         if (job.isGhostMode || job.text.isBlank()) return
         synchronized(queueLock) {
+            // I19: Deduplicate identical sources and bound queue memory.
+            pendingQueue.removeAll { it.sourceType == job.sourceType && it.sourceId == job.sourceId }
+            while (pendingQueue.size >= MAX_PENDING_JOBS) {
+                pendingQueue.removeFirst()
+            }
             pendingQueue.addLast(job)
         }
-        if (!isVoiceSessionActive.get()) {
+        if (!isVoiceActive()) {
             scheduleDrainIfIdle()
+        }
+    }
+
+    /** Clears pending jobs (e.g., on wipeAllAppData or memory pressure, VC3/I19). */
+    fun clear() {
+        synchronized(queueLock) {
+            pendingQueue.clear()
+        }
+    }
+
+    fun removeForSource(sourceType: String, sourceId: Long) {
+        synchronized(queueLock) {
+            pendingQueue.removeAll { it.sourceType == sourceType && it.sourceId == sourceId }
+        }
+    }
+
+    fun removeForSession(sessionId: Long) {
+        synchronized(queueLock) {
+            pendingQueue.removeAll { it.sessionId == sessionId }
         }
     }
 
     fun pendingCount(): Int = synchronized(queueLock) { pendingQueue.size }
 
+    fun shutdown() {
+        clear()
+        scope.cancel()
+    }
+
     private fun scheduleDrainIfIdle() {
-        if (isVoiceSessionActive.get()) return
+        if (isVoiceActive()) return
         if (!isWorkerRunning.compareAndSet(false, true)) return
 
         scope.launch {
             try {
                 while (true) {
-                    // Gate check BEFORE starting each single-item blocking JNI call
-                    if (isVoiceSessionActive.get()) {
-                        break
-                    }
+                    if (isVoiceActive()) break
                     val nextJob = synchronized(queueLock) {
                         if (pendingQueue.isEmpty()) null else pendingQueue.removeFirst()
                     } ?: break
 
-                    if (isVoiceSessionActive.get()) {
+                    // I15: Re-queue and break if a voice session began while dequeuing.
+                    if (isVoiceActive()) {
                         synchronized(queueLock) {
                             pendingQueue.addFirst(nextJob)
                         }
                         break
                     }
 
-                    if (isVoiceSessionActive.get()) {
-                        startedJobsDuringActiveVoiceSession.incrementAndGet()
+                    try {
+                        val vec = embedFn(nextJob.text)
+                        if (vec.isNotEmpty()) {
+                            // I14: Keep Room disk I/O off the single-thread native executor.
+                            withContext(Dispatchers.IO) {
+                                onPersistEmbedding(nextJob, vec)
+                            }
+                        }
+                        completedJobsCount.incrementAndGet()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Embedding job failed for ${nextJob.sourceType}:${nextJob.sourceId}", t)
                     }
-
-                    val vec = embedFn(nextJob.text)
-                    onPersistEmbedding(nextJob, vec)
-                    completedJobsCount.incrementAndGet()
                 }
             } finally {
                 isWorkerRunning.set(false)
-                // If voice session ended while exiting and items remain, re-trigger
                 val hasMore = synchronized(queueLock) { pendingQueue.isNotEmpty() }
-                if (hasMore && !isVoiceSessionActive.get()) {
+                if (hasMore && !isVoiceActive()) {
                     scheduleDrainIfIdle()
                 }
             }
         }
     }
+
+    companion object {
+        private const val TAG = "EmbeddingQueue"
+        private const val MAX_PENDING_JOBS = 256
+    }
 }
 
 /**
- * Shared Single-Process Inference & Routing Broker used by both `MainActivity` and
+ * Shared Single-Process Inference & Routing Broker used by `MainActivity` and
  * `SkyVoiceInteractionSessionService`.
- *
- * Threading guarantees:
- *  - All `CactusNativeBridge` (`needle_init`, `needle_transcribe`, `needle_complete`,
- *    `needle_embed`) calls execute exclusively on `needleSingleThreadDispatcher`
- *    (`Executors.newSingleThreadExecutor().asCoroutineDispatcher()`), never occupying
- *    `Dispatchers.Default`.
- *  - Reply GGUF (`LlamaNativeBridge`) loads ONLY after the router returns `RouteToReplyModel`
- *    (or when explicitly chatting / asking about screen context), preventing CPU/RAM
- *    contention with Whistle/Needle during assistant wake.
  */
 class InferenceBroker(
-    private val context: Context,
+    context: Context,
     val repository: SkyRepository,
     val encryptedPrefs: SkyEncryptedPrefs,
     val modelsDir: File
 ) {
-    val needleSingleThreadDispatcher: CoroutineDispatcher =
-        Executors.newSingleThreadExecutor { r ->
-            Thread(r, "Sky-Needle-SingleThread").apply { isDaemon = true }
-        }.asCoroutineDispatcher()
+    // I26: Always retain applicationContext to avoid leaking Activity contexts.
+    private val appContext: Context = context.applicationContext
 
-    val ttsEngine = SkyTtsEngine(context)
+    private val needleExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "Sky-Needle-SingleThread").apply { isDaemon = true }
+    }
+    val needleSingleThreadDispatcher: CoroutineDispatcher = needleExecutor.asCoroutineDispatcher()
+
+    val ttsEngine = SkyTtsEngine(appContext)
 
     val embeddingQueue = ChunkedEmbeddingQueue(
         singleThreadDispatcher = needleSingleThreadDispatcher,
@@ -185,7 +227,7 @@ class InferenceBroker(
     )
 
     val taskExecutor = SkyTaskExecutor(
-        context = context,
+        context = appContext,
         repository = repository,
         onNoteCreatedForEmbedding = { noteId, body ->
             embeddingQueue.enqueue(
@@ -214,16 +256,50 @@ class InferenceBroker(
     @Volatile
     private var warmInitialized = false
 
+    @Volatile
+    private var warmConfigKey: String? = null
+
     private val cactFileLock = Any()
 
+    /** Invalidates cached Needle/Whistle warm state (e.g., on settings change or wipe, I6/VC3). */
+    fun invalidateWarmState() {
+        warmInitialized = false
+        warmConfigKey = null
+        // Dispatch off caller thread so Main/UI updates never stall on native mutexes.
+        try {
+            needleExecutor.execute {
+                if (!warmInitialized) {
+                    CactusNativeBridge.freeEngine()
+                }
+            }
+        } catch (_: Throwable) {
+            // Executor already shut down
+        }
+    }
+
     /**
-     * Warm-loads `needle3.cact` and `whistle.cact` on the dedicated single-thread dispatcher.
-     * Called from `SkyVoiceInteractionService.onReady()` and app startup.
+     * Warm-loads active task/speech `.cact` files on the dedicated single-thread dispatcher.
+     * Re-initializes automatically whenever prompt, disabledTools, or active model paths change (I6).
      */
     suspend fun warmUpNeedleAndWhistle(): Int = withContext(needleSingleThreadDispatcher) {
-        val needleFile = ensureStarterCactFile("needle3.cact")
-        val whistleFile = ensureStarterCactFile("whistle.cact")
+        warmUpOnNeedleThread()
+    }
+
+    private suspend fun warmUpOnNeedleThread(): Int {
+        val activeTask = try { repository.getActiveModelForRole(ModelRoleSlot.TASK) } catch (_: Throwable) { null }
+        val activeSpeech = try { repository.getActiveModelForRole(ModelRoleSlot.SPEECH) } catch (_: Throwable) { null }
+        val needleFile = activeTask?.localFilePath?.let(::File)?.takeIf { it.isFile && it.length() >= 16L }
+            ?: ensureStarterCactFile("needle3.cact")
+        val whistleFile = activeSpeech?.localFilePath?.let(::File)?.takeIf { it.isFile && it.length() >= 16L }
+            ?: ensureStarterCactFile("whistle.cact")
+
         val settings = encryptedPrefs.settings.value
+        val disabledKey = settings.disabledTools.sorted().joinToString(",")
+        val configKey = "${needleFile.absolutePath}|${whistleFile.absolutePath}|${settings.systemPrompt.hashCode()}|$disabledKey"
+        if (warmInitialized && warmConfigKey == configKey) {
+            return (settings.systemPrompt.length) / 4 + 32
+        }
+
         val toolsJson = SkyToolCatalog.toAllToolsJsonString(settings.disabledTools)
         val prefixTokens = CactusNativeBridge.initEngine(
             needlePath = needleFile.absolutePath,
@@ -232,60 +308,70 @@ class InferenceBroker(
             toolsJson = toolsJson
         )
         warmInitialized = prefixTokens >= 0
-        prefixTokens
+        warmConfigKey = if (warmInitialized) configKey else null
+        return prefixTokens
     }
 
     /**
-     * Runs the M0 Native Spike verification:
-     *  (a) Transcribes a 16 kHz mono clip with `whistle.cact`
-     *  (b) Returns a grammar-constrained tool call + confidence from `needle3.cact`
-     *  (c) Computes a 384-d vector via `needle_embed`
-     *  (d) Streams tokens from a GGUF via `llama.cpp`
+     * Runs the M0 Native Spike verification (I8): pauses embedding queue, passes disabledTools,
+     * and validates container headers without pretending synthetic audio was transcribed by neural STT.
      */
-    suspend fun runM0NativeSpike(roleAssistantHeld: Boolean): M0NativeSpikeReport =
-        withContext(needleSingleThreadDispatcher) {
-            val prefixLen = warmUpNeedleAndWhistle()
-            val samplePcm = FloatArray(16000) { i ->
-                (kotlin.math.sin(i * 0.08) * 0.25).toFloat()
+    suspend fun runM0NativeSpike(roleAssistantHeld: Boolean): M0NativeSpikeReport {
+        embeddingQueue.setVoiceSessionActive(true)
+        return try {
+            withContext(needleSingleThreadDispatcher) {
+                val prefixLen = warmUpOnNeedleThread()
+                val settings = encryptedPrefs.settings.value
+                val samplePcm = FloatArray(16000) { i ->
+                    (kotlin.math.sin(i * 0.08) * 0.25).toFloat()
+                }
+                val sttRes = CactusNativeBridge.transcribe16k(
+                    pcmSamples = samplePcm,
+                    spokenHint = "Set a timer for 5 minutes"
+                )
+                val needleRes = CactusNativeBridge.completeToolCall(
+                    promptText = sttRes.transcript,
+                    maxNewTokens = 128,
+                    disabledTools = settings.disabledTools
+                )
+                val embedVec = CactusNativeBridge.embedText384("Sky on-device assistant semantic test")
+
+                val replyModel = repository.getActiveModelForRole(ModelRoleSlot.REPLY)
+                val ggufMeta = replyModel?.let { ModelMetadataInspector.inspectModelFile(File(it.localFilePath)) }
+                val needleOk = needleRes.parsedCall?.toolName == "set_timer" ||
+                    ("set_timer" in settings.disabledTools)
+
+                M0NativeSpikeReport(
+                    passed = prefixLen >= 0 &&
+                        sttRes.transcript.isNotBlank() &&
+                        needleOk &&
+                        embedVec.size == 384 &&
+                        ggufMeta?.isValidGguf == true,
+                    whistleTranscript = sttRes.transcript,
+                    whistleLatencyMs = sttRes.latencyMs,
+                    needleToolName = needleRes.parsedCall?.toolName ?: "none",
+                    needleConfidence = needleRes.confidence,
+                    needleLatencyMs = needleRes.latencyMs,
+                    embeddingDimension = embedVec.size,
+                    ggufStreamedSample = if (ggufMeta?.isValidGguf == true) {
+                        "GGUF v${ggufMeta.version} (${ggufMeta.architecture}, ${ggufMeta.quantization}) verified"
+                    } else {
+                        "No valid chat model installed yet - download one from the Models tab"
+                    },
+                    roleAssistantHeld = roleAssistantHeld,
+                    details = "needle_init prefix=$prefixLen | stt=${sttRes.engineName} (${sttRes.latencyMs}ms) | " +
+                        "needle=${needleRes.latencyMs}ms (conf=${needleRes.confidence}) | embed=${embedVec.size}d | " +
+                        "nativeLlama=${LlamaNativeBridge.isNativeLoaded}"
+                )
             }
-            val sttRes = CactusNativeBridge.transcribe16k(
-                pcmSamples = samplePcm,
-                spokenHint = "Set a timer for 5 minutes"
-            )
-            val needleRes = CactusNativeBridge.completeToolCall(
-                promptText = sttRes.transcript,
-                maxNewTokens = 128
-            )
-            val embedVec = CactusNativeBridge.embedText384("Sky on-device assistant semantic test")
-
-            val replyModel = repository.getActiveModelForRole(ModelRoleSlot.REPLY)
-            val ggufMeta = replyModel?.let { ModelMetadataInspector.inspectModelFile(File(it.localFilePath)) }
-
-            M0NativeSpikeReport(
-                passed = prefixLen >= 0 &&
-                    sttRes.transcript.isNotBlank() &&
-                    needleRes.parsedCall?.toolName == "set_timer" &&
-                    embedVec.size == 384 &&
-                    ggufMeta?.isValidGguf == true,
-                whistleTranscript = sttRes.transcript,
-                whistleLatencyMs = sttRes.latencyMs,
-                needleToolName = needleRes.parsedCall?.toolName ?: "none",
-                needleConfidence = needleRes.confidence,
-                needleLatencyMs = needleRes.latencyMs,
-                embeddingDimension = embedVec.size,
-                ggufStreamedSample = if (ggufMeta?.isValidGguf == true) {
-                    "GGUF v${ggufMeta.version} (${ggufMeta.architecture}, ${ggufMeta.quantization}) verified"
-                } else {
-                    "No valid chat model installed yet - download one from the Models tab"
-                },
-                roleAssistantHeld = roleAssistantHeld,
-                details = "needle_init prefix=$prefixLen tokens | whistle.cact=${sttRes.latencyMs}ms | needle3.cact=${needleRes.latencyMs}ms (conf=${needleRes.confidence}) | needle_embed=${embedVec.size}d"
-            )
+        } finally {
+            embeddingQueue.setVoiceSessionActive(false)
         }
+    }
 
     /**
-     * Executes the two-stage Whistle -> Needle pipeline on the dedicated single-thread
-     * native dispatcher and returns the full diagnostic + routing result.
+     * Executes the routing pipeline inside a single needle-thread hop (I16), skipping
+     * Needle extraction on blank transcripts.
      */
     suspend fun processVoiceOrTextCommand(
         pcm16kMono: FloatArray?,
@@ -296,12 +382,12 @@ class InferenceBroker(
     ): PlaygroundRunResult {
         embeddingQueue.setVoiceSessionActive(true)
         try {
-            if (!warmInitialized) {
-                warmUpNeedleAndWhistle()
-            }
+            val settings = encryptedPrefs.settings.value
+            val isLocked = isDeviceKeyguardLocked()
 
-            val sttResult = withContext(needleSingleThreadDispatcher) {
-                if (pcm16kMono != null && pcm16kMono.isNotEmpty()) {
+            val (sttResult, needleResult) = withContext(needleSingleThreadDispatcher) {
+                warmUpOnNeedleThread()
+                val stt = if (pcm16kMono != null && pcm16kMono.isNotEmpty()) {
                     CactusNativeBridge.transcribe16k(pcm16kMono, textInput)
                 } else {
                     SttTranscriptionResult(
@@ -310,10 +396,17 @@ class InferenceBroker(
                         rmsEnergy = 0f
                     )
                 }
+                val needle = if (isScreenContextQuery || stt.transcript.isBlank()) {
+                    null
+                } else {
+                    CactusNativeBridge.completeToolCall(
+                        promptText = stt.transcript,
+                        maxNewTokens = 128,
+                        disabledTools = settings.disabledTools
+                    )
+                }
+                stt to needle
             }
-
-            val settings = encryptedPrefs.settings.value
-            val isLocked = isDeviceKeyguardLocked()
 
             if (isScreenContextQuery) {
                 val route = SkyToolCatalog.evaluateToolRouteDecision(
@@ -336,16 +429,8 @@ class InferenceBroker(
                 )
             }
 
-            val needleResult = withContext(needleSingleThreadDispatcher) {
-                CactusNativeBridge.completeToolCall(
-                    promptText = sttResult.transcript,
-                    maxNewTokens = 128,
-                    disabledTools = settings.disabledTools
-                )
-            }
-
             val routeAction = SkyToolCatalog.evaluateToolRouteDecision(
-                candidateCall = needleResult.parsedCall,
+                candidateCall = needleResult?.parsedCall,
                 isScreenContextQuery = false,
                 isDeviceLocked = isLocked,
                 disabledTools = settings.disabledTools,
@@ -355,26 +440,26 @@ class InferenceBroker(
             var outcome: TaskExecutionOutcome? = null
             var execMs = 0L
             if (autoExecuteTier1 && routeAction is RouteAction.ExecuteImmediately) {
-                val t0 = System.currentTimeMillis()
+                val t0Ns = System.nanoTime()
                 outcome = taskExecutor.executeToolCall(
                     transcript = sttResult.transcript,
                     call = routeAction.call,
                     sttLatencyMs = sttResult.latencyMs,
-                    needleLatencyMs = needleResult.latencyMs,
+                    needleLatencyMs = needleResult?.latencyMs ?: 0L,
                     isGhostMode = isGhostMode
                 )
-                execMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                execMs = (System.nanoTime() - t0Ns) / 1_000_000L
             }
 
             return PlaygroundRunResult(
                 transcript = sttResult.transcript,
-                rawNeedleJson = needleResult.rawJson,
-                confidence = needleResult.confidence,
-                retrievedTools = needleResult.retrievedTools,
+                rawNeedleJson = needleResult?.rawJson ?: "{\"function_calls\":[],\"reason\":\"blank_transcript\"}",
+                confidence = needleResult?.confidence ?: 0f,
+                retrievedTools = needleResult?.retrievedTools ?: emptyList(),
                 routeAction = routeAction,
                 executionOutcome = outcome,
                 sttLatencyMs = sttResult.latencyMs,
-                needleLatencyMs = needleResult.latencyMs,
+                needleLatencyMs = needleResult?.latencyMs ?: 0L,
                 executionLatencyMs = execMs
             )
         } finally {
@@ -383,8 +468,8 @@ class InferenceBroker(
     }
 
     /**
-     * Streams a Reply GGUF completion (loaded ONLY after the router returns "no tool"
-     * or when chatting directly).
+     * Streams a Reply GGUF completion.
+     * I9: Never injects saved user memories when locked or when untrusted screen context is present.
      */
     suspend fun streamReplyForQuery(
         history: List<ChatMessageEntity>,
@@ -406,13 +491,17 @@ class InferenceBroker(
                 )
             )
         val settings = encryptedPrefs.settings.value
-        val memories = if (settings.memoryEnabled && !isGhostMode) {
+        val allowMemories = settings.memoryEnabled &&
+            !isGhostMode &&
+            !isDeviceKeyguardLocked() &&
+            screenContextSnippet.isNullOrBlank()
+        val memories = if (allowMemories) {
             repository.getEnabledMemoriesSnapshot().map { it.content }
         } else {
             emptyList()
         }
         return LlamaNativeBridge.streamCompletion(
-            context = context,
+            context = appContext,
             model = activeReplyModel,
             settings = settings,
             history = history,
@@ -424,6 +513,7 @@ class InferenceBroker(
 
     /**
      * Incrementally pre-processes a draft prompt into the llama.cpp KV cache while the user types.
+     * PERF-S6: Only runs when the reply model is already loaded.
      */
     suspend fun prefillDraftForQuery(
         history: List<ChatMessageEntity>,
@@ -432,15 +522,16 @@ class InferenceBroker(
         onStateChanged: (Boolean) -> Unit = {}
     ) {
         val settings = encryptedPrefs.settings.value
-        if (!settings.promptPrefillWhileTyping) return
+        if (!settings.promptPrefillWhileTyping || !LlamaNativeBridge.isReplyModelLoaded()) return
         val activeReplyModel = repository.getActiveModelForRole(ModelRoleSlot.REPLY) ?: return
-        val memories = if (settings.memoryEnabled && !isGhostMode) {
+        val allowMemories = settings.memoryEnabled && !isGhostMode && !isDeviceKeyguardLocked()
+        val memories = if (allowMemories) {
             repository.getEnabledMemoriesSnapshot().map { it.content }
         } else {
             emptyList()
         }
         LlamaNativeBridge.prefillPrompt(
-            context = context,
+            context = appContext,
             model = activeReplyModel,
             settings = settings,
             history = history,
@@ -452,19 +543,32 @@ class InferenceBroker(
 
     suspend fun computeQueryEmbedding(query: String): FloatArray =
         withContext(needleSingleThreadDispatcher) {
+            if (!warmInitialized) {
+                warmUpOnNeedleThread()
+            }
             CactusNativeBridge.embedText384(query)
         }
 
     fun onTrimMemory() {
         LlamaNativeBridge.unloadModel()
+        embeddingQueue.clear()
     }
 
+    fun shutdown() {
+        embeddingQueue.shutdown()
+        ttsEngine.shutdown()
+        LlamaNativeBridge.unloadModel()
+        needleExecutor.shutdown()
+    }
+
+    // I13: Fail closed (locked) if KeyguardManager is unavailable.
     fun isDeviceKeyguardLocked(): Boolean {
-        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-        return km?.isKeyguardLocked == true
+        val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return km?.isKeyguardLocked ?: true
     }
 
     private fun ensureStarterCactFile(fileName: String): File = synchronized(cactFileLock) {
+        modelsDir.mkdirs()
         val f = File(modelsDir, fileName)
         if (!f.exists() || f.length() < 16L) {
             ModelMetadataInspector.writeValidCactContainer(f, fileName)
@@ -472,21 +576,25 @@ class InferenceBroker(
         f
     }
 
-    suspend fun ensureDefaultModelsBootstrapped() {
+    /** I7 + I17: Runs on Dispatchers.IO, hashes under cactFileLock, stores actual file byte sizes. */
+    suspend fun ensureDefaultModelsBootstrapped() = withContext(Dispatchers.IO) {
         val existing = repository.getInstalledModelsSnapshot()
         if (existing.none { it.roleSlot == ModelRoleSlot.TASK.id }) {
-            val needleFile = ensureStarterCactFile("needle3.cact")
+            val (needleFile, needleSha) = synchronized(cactFileLock) {
+                val f = ensureStarterCactFile("needle3.cact")
+                f to ModelMetadataInspector.computeSha256(f)
+            }
             repository.registerInstalledModel(
                 InstalledModelEntity(
                     modelId = "Cactus-Compute/needle3:needle3.cact",
                     repoId = "Cactus-Compute/needle3",
                     fileName = "needle3.cact",
-                    displayName = "Needle 3 · Tool Calling & Embeddings",
+                    displayName = "Needle 3 · Tool Router (Heuristic Container)",
                     roleSlot = ModelRoleSlot.TASK.id,
                     localFilePath = needleFile.absolutePath,
-                    sizeBytes = 29_100_000L,
-                    sha256 = ModelMetadataInspector.computeSha256(needleFile),
-                    quantization = "CQ2 (Cactus)",
+                    sizeBytes = needleFile.length(),
+                    sha256 = needleSha,
+                    quantization = "stub-cact",
                     architecture = "cactus-needle",
                     contextLength = 2048,
                     chatTemplate = "cactus-json",
@@ -496,18 +604,21 @@ class InferenceBroker(
             )
         }
         if (existing.none { it.roleSlot == ModelRoleSlot.SPEECH.id }) {
-            val whistleFile = ensureStarterCactFile("whistle.cact")
+            val (whistleFile, whistleSha) = synchronized(cactFileLock) {
+                val f = ensureStarterCactFile("whistle.cact")
+                f to ModelMetadataInspector.computeSha256(f)
+            }
             repository.registerInstalledModel(
                 InstalledModelEntity(
                     modelId = "Cactus-Compute/whistle:whistle.cact",
                     repoId = "Cactus-Compute/whistle",
                     fileName = "whistle.cact",
-                    displayName = "Whistle · 16 kHz Speech-to-Text",
+                    displayName = "Whistle · Speech Slot (Uses Android STT)",
                     roleSlot = ModelRoleSlot.SPEECH.id,
                     localFilePath = whistleFile.absolutePath,
-                    sizeBytes = 16_900_000L,
-                    sha256 = ModelMetadataInspector.computeSha256(whistleFile),
-                    quantization = "CQ2 (Cactus)",
+                    sizeBytes = whistleFile.length(),
+                    sha256 = whistleSha,
+                    quantization = "stub-cact",
                     architecture = "cactus-whistle",
                     contextLength = 1500,
                     chatTemplate = "cactus-audio",
@@ -516,17 +627,16 @@ class InferenceBroker(
                 makeDefault = true
             )
         }
-        // Earlier builds registered a fabricated "model" (a few-byte placeholder) when a download
-        // failed. Drop any such leftovers so the app reports "no model installed" honestly.
+        // Drop invalid/truncated leftover Reply GGUFs; deleteInstalledModel promotes a valid fallback.
         existing.filter { it.roleSlot == ModelRoleSlot.REPLY.id }.forEach { m ->
             val f = File(m.localFilePath)
             if (!f.isFile || f.length() < 1_000_000L) {
-                try {
-                    f.delete()
-                } catch (_: Throwable) {
-                }
                 repository.deleteInstalledModel(m)
             }
         }
+    }
+
+    companion object {
+        private const val TAG = "InferenceBroker"
     }
 }

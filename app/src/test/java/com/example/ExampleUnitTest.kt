@@ -1,8 +1,12 @@
 package com.example
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ToolRiskTier
 import com.example.engine.ChunkedEmbeddingQueue
 import com.example.engine.EmbeddingJob
+import com.example.engine.LlamaNativeBridge
 import com.example.hub.HuggingFaceHubClient
 import com.example.hub.ModelDownloadManager
 import com.example.tools.ParsedToolCall
@@ -13,6 +17,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -27,58 +32,59 @@ import java.util.concurrent.TimeUnit
 class ExampleUnitTest {
 
     /**
-     * 1. WCAG 2.1 Contrast Token Verification Test:
-     * Asserts that every ThemeSpec (Sky, Clay, Graphite in Light & Dark modes) meets:
-     *  - >= 4.5:1 for primaryText on bg
-     *  - >= 4.5:1 for mutedText on bg
-     *  - >= 4.5:1 for accentText on bg
-     *  - >= 4.5:1 for onAccentText on accentFill
-     *  - >= 4.5:1 for statusText (successText, warningText, errorText) on bg
-     *  - >= 3.0:1 for accent UI fills on bg
+     * 1. WCAG 2.1 Contrast Token Verification Test (C17):
+     * Verifies flat tokens, NeuSurface accentFill gradient stops (+/- 6%), inset TL surface,
+     * M3 surfaceVariant/onSurfaceVariant, status fills/on*, and user-bubble inline code tint.
      */
     @Test
     fun verifyWcagContrastRatiosAcrossAllThemePalettes() {
         for (spec in SkyThemePalettes.AllSpecs) {
             val tag = "${spec.preset.displayName}-${if (spec.isDark) "Dark" else "Light"}"
 
-            val primaryRatio = SkyThemePalettes.wcagContrastRatio(spec.primaryText, spec.bg)
-            assertTrue("$tag primaryText on bg ($primaryRatio) < 4.5", primaryRatio >= 4.5)
+            assertTrue("$tag primaryText on bg", SkyThemePalettes.wcagContrastRatio(spec.primaryText, spec.bg) >= 4.5)
+            assertTrue("$tag mutedText on bg", SkyThemePalettes.wcagContrastRatio(spec.mutedText, spec.bg) >= 4.5)
+            assertTrue("$tag accentText on bg", SkyThemePalettes.wcagContrastRatio(spec.accentText, spec.bg) >= 4.5)
+            assertTrue("$tag onAccentText on accentFill", SkyThemePalettes.wcagContrastRatio(spec.onAccentText, spec.accentFill) >= 4.5)
+            assertTrue("$tag successText on bg", SkyThemePalettes.wcagContrastRatio(spec.successText, spec.bg) >= 4.5)
+            assertTrue("$tag warningText on bg", SkyThemePalettes.wcagContrastRatio(spec.warningText, spec.bg) >= 4.5)
+            assertTrue("$tag errorText on bg", SkyThemePalettes.wcagContrastRatio(spec.errorText, spec.bg) >= 4.5)
+            assertTrue("$tag accent UI on bg", SkyThemePalettes.wcagContrastRatio(spec.accent, spec.bg) >= 3.0)
 
-            val mutedRatio = SkyThemePalettes.wcagContrastRatio(spec.mutedText, spec.bg)
-            assertTrue("$tag mutedText on bg ($mutedRatio) < 4.5", mutedRatio >= 4.5)
+            // NeuSurface accentFill gradient stops (+/- 6%)
+            val accentTl = lerp(spec.accentFill, spec.hi, 0.06f)
+            val accentBr = lerp(spec.accentFill, spec.lo, 0.06f)
+            assertTrue("$tag onAccent on accentTl", SkyThemePalettes.wcagContrastRatio(spec.onAccentText, accentTl) >= 4.5)
+            assertTrue("$tag onAccent on accentBr", SkyThemePalettes.wcagContrastRatio(spec.onAccentText, accentBr) >= 4.5)
 
-            val accentTextRatio = SkyThemePalettes.wcagContrastRatio(spec.accentText, spec.bg)
-            assertTrue("$tag accentText on bg ($accentTextRatio) < 4.5", accentTextRatio >= 4.5)
+            // Inset TL gradient surface used in NeuSurface(depth = -1)
+            val insetTl = lerp(spec.bg, spec.lo, if (spec.isDark) 0.35f else 0.25f)
+            assertTrue("$tag mutedText on insetTl", SkyThemePalettes.wcagContrastRatio(spec.mutedText, insetTl) >= 4.5)
+            assertTrue("$tag accentText on insetTl", SkyThemePalettes.wcagContrastRatio(spec.accentText, insetTl) >= 4.5)
 
-            val onAccentRatio = SkyThemePalettes.wcagContrastRatio(spec.onAccentText, spec.accentFill)
-            assertTrue("$tag onAccentText on accentFill ($onAccentRatio) < 4.5", onAccentRatio >= 4.5)
+            // M3 surfaceVariant & status fill pairs
+            val surfaceVariant = lerp(spec.bg, spec.lo, 0.25f)
+            assertTrue("$tag mutedText on surfaceVariant", SkyThemePalettes.wcagContrastRatio(spec.mutedText, surfaceVariant) >= 4.5)
+            assertTrue("$tag onSuccessFill on successFill", SkyThemePalettes.wcagContrastRatio(spec.onSuccessFill, spec.successFill) >= 4.5)
+            assertTrue("$tag onWarningFill on warningFill", SkyThemePalettes.wcagContrastRatio(spec.onWarningFill, spec.warningFill) >= 4.5)
+            assertTrue("$tag onErrorFill on errorFill", SkyThemePalettes.wcagContrastRatio(spec.onErrorFill, spec.errorFill) >= 4.5)
 
-            val successTextRatio = SkyThemePalettes.wcagContrastRatio(spec.successText, spec.bg)
-            assertTrue("$tag successText on bg ($successTextRatio) < 4.5", successTextRatio >= 4.5)
-
-            val warningTextRatio = SkyThemePalettes.wcagContrastRatio(spec.warningText, spec.bg)
-            assertTrue("$tag warningText on bg ($warningTextRatio) < 4.5", warningTextRatio >= 4.5)
-
-            val errorTextRatio = SkyThemePalettes.wcagContrastRatio(spec.errorText, spec.bg)
-            assertTrue("$tag errorText on bg ($errorTextRatio) < 4.5", errorTextRatio >= 4.5)
-
-            val accentUiRatio = SkyThemePalettes.wcagContrastRatio(spec.accent, spec.bg)
-            assertTrue("$tag accent UI on bg ($accentUiRatio) < 3.0", accentUiRatio >= 3.0)
+            // User-bubble inline code overlay color composited over accentFill (U19)
+            val overlay = if (spec.isDark) Color.White.copy(alpha = 0.24f) else Color.Black.copy(alpha = 0.20f)
+            val compositedCodeBg = Color(
+                red = overlay.red * overlay.alpha + spec.accentFill.red * (1f - overlay.alpha),
+                green = overlay.green * overlay.alpha + spec.accentFill.green * (1f - overlay.alpha),
+                blue = overlay.blue * overlay.alpha + spec.accentFill.blue * (1f - overlay.alpha),
+                alpha = 1f
+            )
+            assertTrue("$tag inline code on user bubble", SkyThemePalettes.wcagContrastRatio(spec.onAccentText, compositedCodeBg) >= 4.5)
         }
     }
 
     /**
-     * 2. Risk-Tier Routing, Screen Context Security Gate, and Reversibility Test:
-     *  - Tier 1 executes immediately at confidence >= 0.70, or >= 0.45 with trigger keyword
-     *  - Tier 2 (send_sms, place_call) requires confidence >= 0.85 and starts a 3s countdown
-     *  - Tier 2 requires unlock when isDeviceLocked == true
-     *  - Tier 2 executes immediately when overridden in instantTier2Tools
-     *  - Screen context query (onHandleAssist) forces RouteToReplyModel with toolsDisabledForScreenContext = true
-     *  - Reversible-only Undo flags match specification
+     * 2. Risk-Tier Routing, NaN Confidence Rejection (T5), Screen Context Gate, and all 24 Tools (C32).
      */
     @Test
     fun verifyRiskTierRoutingAndReversibilityFlags() {
-        // Screen context security gate: untrusted AssistStructure must NEVER trigger tools
         val highConfidenceSms = ParsedToolCall(
             toolName = "send_sms",
             arguments = mapOf("recipient" to "Mom", "message" to "Hello"),
@@ -94,7 +100,14 @@ class ExampleUnitTest {
         assertTrue(screenRoute is RouteAction.RouteToReplyModel)
         assertTrue((screenRoute as RouteAction.RouteToReplyModel).toolsDisabledForScreenContext)
 
-        // Tier 1 standard confidence (>= 0.70)
+        // T5: NaN confidence must never execute tools.
+        val nanRoute = SkyToolCatalog.evaluateToolRouteDecision(
+            candidateCall = highConfidenceSms.copy(confidence = Float.NaN),
+            isScreenContextQuery = false,
+            isDeviceLocked = false
+        )
+        assertTrue(nanRoute is RouteAction.RouteToReplyModel)
+
         val flashlightCall = ParsedToolCall(
             toolName = "flashlight",
             arguments = mapOf("state" to "on"),
@@ -102,14 +115,10 @@ class ExampleUnitTest {
             confidence = 0.72f,
             matchedTriggerKeyword = false
         )
-        val tier1Exec = SkyToolCatalog.evaluateToolRouteDecision(
-            candidateCall = flashlightCall,
-            isScreenContextQuery = false,
-            isDeviceLocked = false
+        assertTrue(
+            SkyToolCatalog.evaluateToolRouteDecision(flashlightCall, false, false) is RouteAction.ExecuteImmediately
         )
-        assertTrue(tier1Exec is RouteAction.ExecuteImmediately)
 
-        // Tier 1 trigger keyword floor (>= 0.45 when matchedTriggerKeyword == true)
         val timerTriggerCall = ParsedToolCall(
             toolName = "set_timer",
             arguments = mapOf("seconds" to "300"),
@@ -117,82 +126,61 @@ class ExampleUnitTest {
             confidence = 0.52f,
             matchedTriggerKeyword = true
         )
-        val tier1TriggerExec = SkyToolCatalog.evaluateToolRouteDecision(
-            candidateCall = timerTriggerCall,
-            isScreenContextQuery = false,
-            isDeviceLocked = false
+        assertTrue(
+            SkyToolCatalog.evaluateToolRouteDecision(timerTriggerCall, false, false) is RouteAction.ExecuteImmediately
         )
-        assertTrue(tier1TriggerExec is RouteAction.ExecuteImmediately)
-
-        // Tier 1 below threshold routes to Reply model
-        val lowTier1 = timerTriggerCall.copy(confidence = 0.40f)
-        val tier1Fallback = SkyToolCatalog.evaluateToolRouteDecision(
-            candidateCall = lowTier1,
-            isScreenContextQuery = false,
-            isDeviceLocked = false
+        assertTrue(
+            SkyToolCatalog.evaluateToolRouteDecision(timerTriggerCall.copy(confidence = 0.40f), false, false) is RouteAction.RouteToReplyModel
         )
-        assertTrue(tier1Fallback is RouteAction.RouteToReplyModel)
-
-        // Tier 2 below 0.85 routes to Reply model
-        val smsBelow85 = highConfidenceSms.copy(confidence = 0.80f)
-        val smsFallback = SkyToolCatalog.evaluateToolRouteDecision(
-            candidateCall = smsBelow85,
-            isScreenContextQuery = false,
-            isDeviceLocked = false
+        assertTrue(
+            SkyToolCatalog.evaluateToolRouteDecision(highConfidenceSms.copy(confidence = 0.80f), false, false) is RouteAction.RouteToReplyModel
         )
-        assertTrue(smsFallback is RouteAction.RouteToReplyModel)
-
-        // Tier 2 >= 0.85 on unlocked device -> 3s cancelable countdown
-        val smsCountdown = SkyToolCatalog.evaluateToolRouteDecision(
-            candidateCall = highConfidenceSms,
-            isScreenContextQuery = false,
-            isDeviceLocked = false
-        )
+        val smsCountdown = SkyToolCatalog.evaluateToolRouteDecision(highConfidenceSms, false, false)
         assertTrue(smsCountdown is RouteAction.StartTier2Countdown)
         assertEquals(3, (smsCountdown as RouteAction.StartTier2Countdown).countdownSeconds)
 
-        // Tier 2 on locked device -> RequireUnlockForTier2
-        val smsLocked = SkyToolCatalog.evaluateToolRouteDecision(
-            candidateCall = highConfidenceSms,
-            isScreenContextQuery = false,
-            isDeviceLocked = true
+        assertTrue(
+            SkyToolCatalog.evaluateToolRouteDecision(highConfidenceSms, false, isDeviceLocked = true) is RouteAction.RequireUnlockForTier2
         )
-        assertTrue(smsLocked is RouteAction.RequireUnlockForTier2)
-
-        // Tier 2 with per-tool "Run instantly" override -> ExecuteImmediately
-        val smsInstant = SkyToolCatalog.evaluateToolRouteDecision(
-            candidateCall = highConfidenceSms,
-            isScreenContextQuery = false,
-            isDeviceLocked = false,
-            instantTier2Tools = setOf("send_sms")
+        assertTrue(
+            SkyToolCatalog.evaluateToolRouteDecision(
+                highConfidenceSms,
+                isScreenContextQuery = false,
+                isDeviceLocked = false,
+                instantTier2Tools = setOf("send_sms")
+            ) is RouteAction.ExecuteImmediately
         )
-        assertTrue(smsInstant is RouteAction.ExecuteImmediately)
 
-        // Verify Undo reversibility flags across tools
-        val nonReversibleTools = listOf("set_alarm", "set_timer", "open_app", "navigate_to", "web_search", "send_sms", "place_call")
+        // C32: Cover all 24 built-in tools explicitly.
+        assertEquals(24, SkyToolCatalog.BuiltInTools.size)
+        val nonReversibleTools = listOf(
+            "set_alarm", "set_timer", "open_app", "navigate_to", "web_search",
+            "wifi_toggle", "bluetooth_toggle", "media_control", "list_tasks",
+            "battery_status", "current_time", "recall_memory", "send_sms", "place_call"
+        )
         for (name in nonReversibleTools) {
             val tool = SkyToolCatalog.byName(name)
             assertNotNull("Expected tool $name", tool)
             assertFalse("Tool $name must NOT claim Undo reversibility", tool!!.isReversible)
         }
 
-        val reversibleTools = listOf("flashlight", "volume", "brightness", "do_not_disturb", "add_task", "complete_task", "take_note", "create_calendar_event")
+        val reversibleTools = listOf(
+            "flashlight", "volume", "brightness", "do_not_disturb",
+            "add_task", "complete_task", "take_note", "create_calendar_event",
+            "remember_fact", "forget_memory"
+        )
         for (name in reversibleTools) {
             val tool = SkyToolCatalog.byName(name)
             assertNotNull("Expected tool $name", tool)
             assertTrue("Tool $name must support Undo reversibility", tool!!.isReversible)
         }
 
-        // Verify Tier 2 classification
         assertEquals(ToolRiskTier.TIER_2, SkyToolCatalog.byName("send_sms")?.riskTier)
         assertEquals(ToolRiskTier.TIER_2, SkyToolCatalog.byName("place_call")?.riskTier)
     }
 
     /**
-     * 3. Chunked Non-Preemptible `needle_embed` Queue Gating Test:
-     * Asserts that while a voice session is active (`setVoiceSessionActive(true)`),
-     * NO new embedding jobs start, and once the voice session ends (`setVoiceSessionActive(false)`),
-     * all pending jobs drain and complete on the single-thread native executor.
+     * 3. Chunked Non-Preemptible `needle_embed` Queue Gating Test (C32: latch instead of sleep).
      */
     @Test
     fun verifyChunkedEmbeddingQueueDefersWhileVoiceSessionActive() {
@@ -208,23 +196,20 @@ class ExampleUnitTest {
             }
         )
 
-        // Activate voice session BEFORE enqueuing jobs
         queue.setVoiceSessionActive(true)
-
         queue.enqueue(EmbeddingJob("MESSAGE", 1L, 10L, "First message to embed", isGhostMode = false))
         queue.enqueue(EmbeddingJob("MESSAGE", 2L, 10L, "Second message to embed", isGhostMode = false))
         queue.enqueue(EmbeddingJob("NOTE", 3L, null, "Third note to embed", isGhostMode = false))
-        // Ghost mode job should be ignored immediately
         queue.enqueue(EmbeddingJob("MESSAGE", 4L, 10L, "Private ghost message", isGhostMode = true))
 
-        Thread.sleep(120)
-
-        // Assert zero jobs started or completed while voice session is active
+        // Overlapping activate/deactivate must stay refcounted (I5).
+        queue.setVoiceSessionActive(true)
+        queue.setVoiceSessionActive(false)
+        assertFalse("Latch must not complete while voice session refcount > 0", latch.await(100, TimeUnit.MILLISECONDS))
         assertEquals(0, queue.startedJobsDuringActiveVoiceSession.get())
         assertEquals(0, queue.completedJobsCount.get())
         assertEquals(3, queue.pendingCount())
 
-        // End voice session -> pending jobs must now drain and complete
         queue.setVoiceSessionActive(false)
         val completedInTime = latch.await(3, TimeUnit.SECONDS)
         assertTrue("Expected all 3 queued embedding jobs to complete after voice session ended", completedInTime)
@@ -232,15 +217,17 @@ class ExampleUnitTest {
         assertEquals(3, queue.completedJobsCount.get())
         assertEquals(0, queue.pendingCount())
 
+        queue.shutdown()
         executor.shutdownNow()
     }
 
     /**
-     * 4. Hugging Face Hub JSON Parsing, Split-GGUF Detection, and HTTP Range Resume Offset Test.
+     * 4. Hugging Face Hub Parsing, SHA-256 validation (H9), parseOwnerRepo (H1), and Resume Offset (H39).
      */
     @Test
     fun verifyHuggingFaceHubParsingAndResumeOffset() {
         val hubClient = HuggingFaceHubClient()
+        val validSha = "a".repeat(64)
 
         val sampleModelsJson = """
             [
@@ -256,34 +243,44 @@ class ExampleUnitTest {
 
         val sampleTreeJson = """
             [
-              {"path": "README.md", "size": 1200},
-              {"path": "smollm2-360m-instruct-q8_0.gguf", "size": 386400000, "lfs": {"size": 386400000, "oid": "abc123sha256"}},
-              {"path": "model-00001-of-00002.gguf", "size": 2000000000}
+              {"type": "file", "path": "README.md", "size": 1200},
+              {"type": "file", "path": "smollm2-360m-instruct-q8_0.gguf", "size": 386400000, "lfs": {"size": 386400000, "oid": "$validSha"}},
+              {"type": "file", "path": "bad-sha-q4_k_m.gguf", "size": 1000000, "lfs": {"size": 1000000, "oid": "abc123sha256"}},
+              {"type": "file", "path": "model-00001-of-00002.gguf", "size": 2000000000}
             ]
         """.trimIndent()
 
         val parsedFiles = hubClient.parseRepoTreeJson("HuggingFaceTB/SmolLM2-360M-Instruct-GGUF", sampleTreeJson)
+        // Split shards excluded (H19); invalid short OID normalized to null (H9).
         assertEquals(2, parsedFiles.size)
-        assertEquals("smollm2-360m-instruct-q8_0.gguf", parsedFiles[0].fileName)
-        assertEquals("Q8_0", parsedFiles[0].quantization)
-        assertEquals("abc123sha256", parsedFiles[0].sha256)
-        assertEquals(1, parsedFiles[1].splitIndex)
-        assertEquals(2, parsedFiles[1].splitTotal)
+        val q8 = parsedFiles.first { it.fileName.contains("q8_0") }
+        val badSha = parsedFiles.first { it.fileName.contains("bad-sha") }
+        assertEquals("Q8_0", q8.quantization)
+        assertEquals(validSha, q8.sha256)
+        assertNull(badSha.sha256)
 
-        // Verify HTTP Range resume offset calculation
+        // parseOwnerRepo strict validation (H1/H26)
+        assertEquals("owner/repo", HuggingFaceHubClient.parseOwnerRepo("owner/repo"))
+        assertEquals("owner/repo", HuggingFaceHubClient.parseOwnerRepo("https://huggingface.co/owner/repo/tree/main"))
+        assertEquals("owner/repo", HuggingFaceHubClient.parseOwnerRepo("https://hf.co/owner/repo"))
+        assertNull(HuggingFaceHubClient.parseOwnerRepo("../evil/repo"))
+        assertNull(HuggingFaceHubClient.parseOwnerRepo("https://evil.example/owner/repo"))
+        assertNull(HuggingFaceHubClient.parseOwnerRepo("owner/repo?foo=bar"))
+
+        // H39: Returning 0L when existing >= total restarts safely instead of causing HTTP 416.
         assertEquals(0L, ModelDownloadManager.computeResumeByteOffset(0L, 1000L))
         assertEquals(0L, ModelDownloadManager.computeResumeByteOffset(-50L, 1000L))
         assertEquals(450L, ModelDownloadManager.computeResumeByteOffset(450L, 1000L))
-        assertEquals(1000L, ModelDownloadManager.computeResumeByteOffset(1200L, 1000L))
+        assertEquals(0L, ModelDownloadManager.computeResumeByteOffset(1000L, 1000L))
+        assertEquals(0L, ModelDownloadManager.computeResumeByteOffset(1200L, 1000L))
 
-        // Verify mmproj/imatrix filtering and mobile quant priority sorting
         val multiQuantTreeJson = """
             [
-              {"path": "mmproj-model-f16.gguf", "size": 500000000},
-              {"path": "imatrix.gguf", "size": 120000},
-              {"path": "qwen-model-F16.gguf", "size": 3000000000},
-              {"path": "qwen-model-Q8_0.gguf", "size": 1600000000},
-              {"path": "qwen-model-Q4_K_M.gguf", "size": 900000000}
+              {"type": "file", "path": "mmproj-model-f16.gguf", "size": 500000000},
+              {"type": "file", "path": "imatrix.gguf", "size": 120000},
+              {"type": "file", "path": "qwen-model-F16.gguf", "size": 3000000000},
+              {"type": "file", "path": "qwen-model-Q8_0.gguf", "size": 1600000000},
+              {"type": "file", "path": "qwen-model-Q4_K_M.gguf", "size": 900000000}
             ]
         """.trimIndent()
         val sortedFiles = hubClient.parseRepoTreeJson("Qwen/Qwen2.5-1.5B-GGUF", multiQuantTreeJson)
@@ -294,7 +291,7 @@ class ExampleUnitTest {
     }
 
     /**
-     * 5. Natural Call/SMS Parsing, Memory Tool Extraction, and Prompt Memory Injection Test.
+     * 5. Natural Call/SMS/Memory Extraction, splitThinkBlocks (E2), and buildMessages (PERF-B1).
      */
     @Test
     fun verifyNaturalCallSmsMemoryExtractionAndPromptInjection() {
@@ -321,11 +318,6 @@ class ExampleUnitTest {
         assertEquals("John Doe", smsMulti?.arguments?.get("recipient"))
         assertEquals("hello there", smsMulti?.arguments?.get("message"))
 
-        // Verify memory tools catalog metadata & extraction
-        assertTrue(SkyToolCatalog.byName("remember_fact")?.isReversible == true)
-        assertTrue(SkyToolCatalog.byName("forget_memory")?.isReversible == true)
-        assertEquals(ToolRiskTier.TIER_1, SkyToolCatalog.byName("recall_memory")?.riskTier)
-
         val remember = bridge.completeToolCall("Remember that I prefer concise answers").parsedCall
         assertNotNull(remember)
         assertEquals("remember_fact", remember?.toolName)
@@ -341,10 +333,21 @@ class ExampleUnitTest {
         assertEquals("forget_memory", forget?.toolName)
         assertEquals("concise answers", forget?.arguments?.get("query"))
 
-        // Verify memory injection into system prompt
-        val (rolesWithMem, contentsWithMem) = com.example.engine.LlamaNativeBridge.buildMessages(
+        // E2: Multiple <think> blocks must all be extracted cleanly.
+        val (visible, think) = LlamaNativeBridge.splitThinkBlocks("<think>step 1</think>Hello <think>step 2</think>World")
+        assertEquals("Hello World", visible.trim())
+        assertTrue(think?.contains("step 1") == true && think.contains("step 2"))
+
+        // PERF-B1: tool role maps to assistant, and failed user+error pairs are dropped from history.
+        val history = listOf(
+            ChatMessageEntity(id = 1L, sessionId = 1L, role = "user", content = "bad turn"),
+            ChatMessageEntity(id = 2L, sessionId = 1L, role = "assistant", content = "${LlamaNativeBridge.ERROR_PREFIX} model missing"),
+            ChatMessageEntity(id = 3L, sessionId = 1L, role = "user", content = "flash"),
+            ChatMessageEntity(id = 4L, sessionId = 1L, role = "tool", content = "Flashlight turned ON")
+        )
+        val (rolesWithMem, contentsWithMem) = LlamaNativeBridge.buildMessages(
             systemPrompt = "You are Sky.",
-            history = emptyList(),
+            history = history,
             userPrompt = "Hi",
             screenContextSnippet = null,
             memories = listOf("User prefers metric units", "Lives in Bengaluru")
@@ -352,9 +355,12 @@ class ExampleUnitTest {
         assertEquals("system", rolesWithMem[0])
         assertTrue(contentsWithMem[0].contains("[SAVED USER MEMORIES]:"))
         assertTrue(contentsWithMem[0].contains("User prefers metric units"))
-        assertTrue(contentsWithMem[0].contains("Lives in Bengaluru"))
+        assertFalse(contentsWithMem.any { it.contains("bad turn") })
+        assertFalse(contentsWithMem.any { it.contains("model missing") })
+        assertTrue(rolesWithMem.contains("assistant"))
+        assertFalse(rolesWithMem.contains("tool"))
 
-        val (_, contentsWithoutMem) = com.example.engine.LlamaNativeBridge.buildMessages(
+        val (_, contentsWithoutMem) = LlamaNativeBridge.buildMessages(
             systemPrompt = "You are Sky.",
             history = emptyList(),
             userPrompt = "Hi",

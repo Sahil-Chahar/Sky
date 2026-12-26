@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -28,11 +30,13 @@ import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -42,6 +46,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,12 +60,14 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.NoteEntity
 import com.example.data.local.TaskExecutionLogEntity
 import com.example.data.local.TodoItemEntity
+import com.example.data.local.safeTake
 import com.example.engine.M0NativeSpikeReport
 import com.example.engine.PlaygroundRunResult
 import com.example.tools.RouteAction
 import com.example.ui.components.NeuSurface
 import com.example.ui.theme.RobotoMonoFontFamily
 import com.example.ui.theme.SkyTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -70,6 +77,8 @@ fun TasksScreen(
     notes: List<NoteEntity>,
     taskLogs: List<TaskExecutionLogEntity>,
     m0Report: M0NativeSpikeReport?,
+    statusNotice: String? = null,
+    onDismissNotice: () -> Unit = {},
     onOpenDrawer: () -> Unit,
     onNavigateBackToChat: () -> Unit,
     onAddTodo: (String) -> Unit,
@@ -84,9 +93,12 @@ fun TasksScreen(
 ) {
     val spec = SkyTheme.spec
     val scope = rememberCoroutineScope()
-    var activeTab by remember { mutableIntStateOf(0) } // 0 = Today To-Dos, 1 = Notes, 2 = History
-    var newTodoText by remember { mutableStateOf("") }
-    var newNoteBody by remember { mutableStateOf("") }
+    // U15: Saveable tab and input drafts survive rotation.
+    var activeTab by rememberSaveable { mutableIntStateOf(0) }
+    var newTodoText by rememberSaveable { mutableStateOf("") }
+    var newNoteBody by rememberSaveable { mutableStateOf("") }
+    var isRunningM0 by remember { mutableStateOf(false) }
+    var m0Error by remember { mutableStateOf<String?>(null) }
 
     BackHandler {
         onNavigateBackToChat()
@@ -98,6 +110,8 @@ fun TasksScreen(
             .background(spec.bg)
             .windowInsetsPadding(WindowInsets.statusBars)
             .windowInsetsPadding(WindowInsets.navigationBars)
+            // U14: Keep inputs & lists visible above soft keyboard.
+            .imePadding()
     ) {
         // Header
         Row(
@@ -150,13 +164,70 @@ fun TasksScreen(
             }
         }
 
-        // M0 Native Spike Status Banner
-        if (m0Report != null) {
+        // U11: Surface undo / task status notice banner in TasksScreen.
+        if (!statusNotice.isNullOrBlank()) {
+            NeuSurface(
+                depth = 1,
+                shape = RoundedCornerShape(16.dp),
+                cornerRadiusDp = 16.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = statusNotice,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = spec.accentText,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(vertical = 10.dp)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clickable { onDismissNotice() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Dismiss notice",
+                            tint = spec.mutedText,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // M0 Native Spike Status Banner (U6 + U24)
+        if (m0Report != null || isRunningM0 || m0Error != null) {
             NeuSurface(
                 depth = 1,
                 shape = RoundedCornerShape(20.dp),
                 cornerRadiusDp = 20.dp,
-                onClick = { scope.launch { onReRunM0Spike() } },
+                enabled = !isRunningM0,
+                onClick = {
+                    if (isRunningM0) return@NeuSurface
+                    isRunningM0 = true
+                    m0Error = null
+                    scope.launch {
+                        try {
+                            onReRunM0Spike()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            m0Error = t.message ?: t.javaClass.simpleName
+                        } finally {
+                            isRunningM0 = false
+                        }
+                    }
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 18.dp, vertical = 4.dp)
@@ -167,20 +238,38 @@ fun TasksScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Verified,
-                        contentDescription = null,
-                        tint = if (m0Report.passed) spec.successFill else spec.warningFill,
-                        modifier = Modifier.size(22.dp)
-                    )
+                    if (isRunningM0) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = spec.accentText
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Verified,
+                            contentDescription = null,
+                            tint = if (m0Report?.passed == true) spec.successFill else spec.warningFill,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                     Column(modifier = Modifier.weight(1f)) {
+                        val statusText = when {
+                            isRunningM0 -> "CHECKING…"
+                            m0Error != null -> "ERROR"
+                            m0Report?.passed == true -> "PASSED"
+                            else -> "NEEDS SETUP"
+                        }
                         Text(
-                            text = "M0 Native Spike: ${if (m0Report.passed) "PASSED" else "CHECKING"}",
+                            text = "M0 Native Spike: $statusText",
                             style = MaterialTheme.typography.labelLarge,
-                            color = if (m0Report.passed) spec.successText else spec.warningText
+                            color = if (m0Report?.passed == true && !isRunningM0 && m0Error == null) {
+                                spec.successText
+                            } else {
+                                spec.warningText
+                            }
                         )
                         Text(
-                            text = m0Report.details,
+                            text = m0Error ?: m0Report?.details ?: "Running verification…",
                             style = MaterialTheme.typography.labelMedium,
                             color = spec.mutedText
                         )
@@ -189,7 +278,7 @@ fun TasksScreen(
             }
         }
 
-        // Segmented Neumorphic Tabs: Today's To-Dos | Notes | Task History
+        // Segmented Neumorphic Tabs
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -227,7 +316,6 @@ fun TasksScreen(
 
         when (activeTab) {
             0 -> {
-                // Today's To-Do List
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -244,6 +332,7 @@ fun TasksScreen(
                         BasicTextField(
                             value = newTodoText,
                             onValueChange = { newTodoText = it },
+                            maxLines = 3, // U26
                             textStyle = MaterialTheme.typography.bodyLarge.copy(color = spec.primaryText),
                             cursorBrush = SolidColor(spec.accent),
                             modifier = Modifier
@@ -313,14 +402,15 @@ fun TasksScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                    .padding(start = 14.dp, end = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(vertical = 12.dp)
                                 ) {
                                     Icon(
                                         imageVector = if (item.isCompleted) {
@@ -328,7 +418,7 @@ fun TasksScreen(
                                         } else {
                                             Icons.Rounded.CheckBoxOutlineBlank
                                         },
-                                        contentDescription = "Toggle task completion",
+                                        contentDescription = if (item.isCompleted) "Mark incomplete" else "Mark complete",
                                         tint = if (item.isCompleted) spec.successFill else spec.accentText
                                     )
                                     Text(
@@ -342,14 +432,20 @@ fun TasksScreen(
                                         }
                                     )
                                 }
-                                Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = "Delete task",
-                                    tint = spec.mutedText,
+                                // U23: 48dp touch target for delete button.
+                                Box(
                                     modifier = Modifier
-                                        .size(20.dp)
-                                        .clickable { onDeleteTodo(item.id) }
-                                )
+                                        .size(48.dp)
+                                        .clickable { onDeleteTodo(item.id) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Delete task",
+                                        tint = spec.mutedText,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -357,7 +453,6 @@ fun TasksScreen(
             }
 
             1 -> {
-                // Saved Voice/Text Notes (indexed via needle_embed)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -374,6 +469,7 @@ fun TasksScreen(
                         BasicTextField(
                             value = newNoteBody,
                             onValueChange = { newNoteBody = it },
+                            maxLines = 4, // U26
                             textStyle = MaterialTheme.typography.bodyLarge.copy(color = spec.primaryText),
                             cursorBrush = SolidColor(spec.accent),
                             modifier = Modifier
@@ -397,8 +493,10 @@ fun TasksScreen(
                         shape = CircleShape,
                         cornerRadiusDp = 24.dp,
                         onClick = {
-                            if (newNoteBody.isNotBlank()) {
-                                onAddNote(newNoteBody.take(32), newNoteBody.trim())
+                            val trimmed = newNoteBody.trim()
+                            if (trimmed.isNotEmpty()) {
+                                // U31: Trim before taking title preview.
+                                onAddNote(trimmed.safeTake(32), trimmed)
                                 newNoteBody = ""
                             }
                         },
@@ -429,11 +527,14 @@ fun TasksScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(14.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                    .padding(start = 14.dp, end = 2.dp),
                                 verticalAlignment = Alignment.Top
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(vertical = 14.dp)
+                                ) {
                                     Text(
                                         text = note.title,
                                         style = MaterialTheme.typography.titleMedium,
@@ -446,14 +547,19 @@ fun TasksScreen(
                                         color = spec.mutedText
                                     )
                                 }
-                                Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = "Delete note",
-                                    tint = spec.mutedText,
+                                Box(
                                     modifier = Modifier
-                                        .size(20.dp)
-                                        .clickable { onDeleteNote(note.id) }
-                                )
+                                        .size(48.dp)
+                                        .clickable { onDeleteNote(note.id) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Delete note",
+                                        tint = spec.mutedText,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -461,7 +567,6 @@ fun TasksScreen(
             }
 
             else -> {
-                // Task Execution History Log
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(18.dp),
@@ -489,20 +594,25 @@ fun TasksScreen(
                                 modifier = Modifier.padding(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
+                                // U25: Weight + ellipsis keeps confidence badge visible on narrow widths.
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "${log.toolName} (${log.riskTier.uppercase()})",
+                                        text = "${log.toolName} (${log.riskTier.uppercase(Locale.ROOT)})",
                                         style = MaterialTheme.typography.titleMedium,
-                                        color = spec.primaryText
+                                        color = spec.primaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
                                     )
                                     Text(
                                         text = String.format(Locale.US, "conf %.2f", log.confidence),
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = spec.accentText
+                                        color = spec.accentText,
+                                        maxLines = 1
                                     )
                                 }
                                 Text(
@@ -566,11 +676,6 @@ fun TasksScreen(
     }
 }
 
-/**
- * Tool Playground Screen (Settings -> Advanced / Tasks):
- * Type or speak a command and inspect the raw Whistle transcript, Needle 3 JSON output,
- * calibrated confidence score, retrieved top-5 tools, risk tier decision, and per-stage latency.
- */
 @Composable
 fun ToolPlaygroundScreen(
     lastResult: PlaygroundRunResult?,
@@ -579,8 +684,8 @@ fun ToolPlaygroundScreen(
     modifier: Modifier = Modifier
 ) {
     val spec = SkyTheme.spec
-    var prompt by remember { mutableStateOf("Set a timer for 5 minutes") }
-    var executeAction by remember { mutableStateOf(true) }
+    var prompt by rememberSaveable { mutableStateOf("Set a timer for 5 minutes") }
+    var executeAction by rememberSaveable { mutableStateOf(true) }
 
     BackHandler { onBack() }
 
@@ -590,6 +695,7 @@ fun ToolPlaygroundScreen(
             .background(spec.bg)
             .windowInsetsPadding(WindowInsets.statusBars)
             .windowInsetsPadding(WindowInsets.navigationBars)
+            .imePadding() // U14
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -631,6 +737,7 @@ fun ToolPlaygroundScreen(
             BasicTextField(
                 value = prompt,
                 onValueChange = { prompt = it },
+                maxLines = 4, // U26
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = spec.primaryText),
                 cursorBrush = SolidColor(spec.accent),
                 modifier = Modifier
@@ -640,9 +747,10 @@ fun ToolPlaygroundScreen(
             )
         }
 
+        // U27: Spaced/weighted row + blank validation on Run Pipeline.
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             NeuSurface(
@@ -650,28 +758,34 @@ fun ToolPlaygroundScreen(
                 shape = CircleShape,
                 cornerRadiusDp = 20.dp,
                 contentAlignment = Alignment.Center,
-                onClick = { executeAction = !executeAction }
+                onClick = { executeAction = !executeAction },
+                modifier = Modifier.weight(1f)
             ) {
                 Text(
                     text = if (executeAction) "Execute Tier 1: ON" else "Dry-Run Only",
                     style = MaterialTheme.typography.labelLarge,
                     color = if (executeAction) spec.accentText else spec.primaryText,
                     maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)
                 )
             }
 
             NeuSurface(
                 depth = 1,
                 accentFill = true,
+                enabled = prompt.isNotBlank(),
                 shape = CircleShape,
                 cornerRadiusDp = 24.dp,
                 contentAlignment = Alignment.Center,
-                onClick = { onRunCommand(prompt, executeAction) },
+                onClick = {
+                    val clean = prompt.trim()
+                    if (clean.isNotEmpty()) onRunCommand(clean, executeAction)
+                },
                 modifier = Modifier.testTag("playground_run_button")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
