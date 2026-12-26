@@ -1,6 +1,7 @@
 package com.example.tools
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.content.ContentUris
 import android.content.ContentValues
@@ -19,11 +20,15 @@ import android.provider.CalendarContract
 import android.provider.ContactsContract
 import android.provider.Settings
 import android.telephony.SmsManager
+import android.util.Log
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.example.assistant.SkyAccessibilityService
 import com.example.data.local.TaskExecutionLogEntity
+import com.example.data.local.safeTake
 import com.example.data.repository.SkyRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -43,21 +48,47 @@ data class TaskExecutionOutcome(
 )
 
 /**
- * Executes device actions silently without runtime permission dialogs.
- * Records every execution in Room (`TaskExecutionLogEntity`, skipped in Ghost Mode)
- * and provides real Undo restoration for all reversible tools:
- *  - `volume`, `brightness`, `do_not_disturb`, `flashlight`, `add_task`, `complete_task`,
- *    `take_note`, `create_calendar_event`, `remember_fact`, `forget_memory`.
- * Non-reversible tools (`set_alarm`, `set_timer`, `open_app`, `navigate_to`, `web_search`)
- * never claim Undo and instead offer contextual quick-open shortcuts where helpful.
+ * Executes device actions on `Dispatchers.IO` (T4) with real error reporting (no fake successes,
+ * T6-T8), atomic Undo claiming (T9), Ghost Mode enforcement (T12, T13, VC5), lockscreen guards
+ * for personal memory & Tier-2 tools (X1, A24), and hardened phone/contact resolution (T10, T16).
  */
 class SkyTaskExecutor(
-    private val context: Context,
+    context: Context,
     private val repository: SkyRepository,
     private val onNoteCreatedForEmbedding: ((noteId: Long, body: String) -> Unit)? = null,
     private val onMemoryCreatedForEmbedding: ((memoryId: Long, content: String) -> Unit)? = null
 ) {
+    private val appContext: Context = context.applicationContext
+
+    @Volatile
     private var currentTorchState: Boolean = false
+
+    @Volatile
+    private var torchCallbackRegistered: Boolean = false
+
+    private val torchLock = Any()
+
+    private fun ensureTorchCallback() {
+        if (torchCallbackRegistered) return
+        synchronized(torchLock) {
+            if (torchCallbackRegistered) return
+            try {
+                val cm = appContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return
+                cm.registerTorchCallback(object : CameraManager.TorchCallback() {
+                    override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                        currentTorchState = enabled
+                    }
+                }, android.os.Handler(android.os.Looper.getMainLooper()))
+                torchCallbackRegistered = true
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun isDeviceLocked(): Boolean {
+        val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return km?.isKeyguardLocked ?: true
+    }
 
     suspend fun executeToolCall(
         transcript: String,
@@ -65,11 +96,23 @@ class SkyTaskExecutor(
         sttLatencyMs: Long,
         needleLatencyMs: Long,
         isGhostMode: Boolean
-    ): TaskExecutionOutcome {
-        val startMs = System.currentTimeMillis()
-        val toolDef = SkyToolCatalog.byName(call.toolName)
+    ): TaskExecutionOutcome = withContext(Dispatchers.IO) {
+        val startNs = System.nanoTime()
+        val normalizedName = call.toolName.lowercase(Locale.ROOT)
+        val toolDef = SkyToolCatalog.byName(normalizedName)
 
-        val outcome = when (call.toolName) {
+        // X1 / A24: Enforce lockscreen guard inside executor too so callers cannot bypass routing.
+        if (isDeviceLocked() && normalizedName in LOCKSCREEN_BLOCKED_TOOLS) {
+            return@withContext TaskExecutionOutcome(
+                toolName = normalizedName,
+                title = "Unlock Required",
+                spokenSummary = "Unlock your phone first to run ${toolDef?.title ?: normalizedName}.",
+                executionPathUsed = "Lockscreen Security Gate",
+                isReversible = false
+            )
+        }
+
+        val outcome = when (normalizedName) {
             "set_alarm" -> runSetAlarm(call.arguments)
             "set_timer" -> runSetTimer(call.arguments)
             "create_calendar_event" -> runCreateCalendarEvent(call.arguments)
@@ -85,7 +128,7 @@ class SkyTaskExecutor(
             "navigate_to" -> runNavigateTo(call.arguments)
             "web_search" -> runWebSearch(call.arguments)
             "media_control" -> runMediaControl(call.arguments)
-            "add_task" -> runAddTask(call.arguments)
+            "add_task" -> runAddTask(call.arguments, isGhostMode)
             "list_tasks" -> runListTasks()
             "complete_task" -> runCompleteTask(call.arguments)
             "take_note" -> runTakeNote(call.arguments, isGhostMode)
@@ -93,9 +136,9 @@ class SkyTaskExecutor(
             "current_time" -> runCurrentTime()
             "remember_fact" -> runRememberFact(call.arguments, isGhostMode)
             "recall_memory" -> runRecallMemory(call.arguments)
-            "forget_memory" -> runForgetMemory(call.arguments)
+            "forget_memory" -> runForgetMemory(call.arguments, isGhostMode)
             else -> TaskExecutionOutcome(
-                toolName = call.toolName,
+                toolName = normalizedName,
                 title = toolDef?.title ?: call.toolName,
                 spokenSummary = "Action ${call.toolName} is not recognized.",
                 executionPathUsed = "None",
@@ -103,19 +146,19 @@ class SkyTaskExecutor(
             )
         }
 
-        val execLatency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+        val execLatencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
         val logId = repository.recordTaskLog(
             log = TaskExecutionLogEntity(
                 transcript = transcript,
-                toolName = call.toolName,
+                toolName = normalizedName,
                 argumentsJson = call.argumentsJson,
-                riskTier = (toolDef?.riskTier?.id ?: "tier_1"),
-                confidence = call.confidence,
+                riskTier = toolDef?.riskTier?.id ?: "tier_1",
+                confidence = if (call.confidence.isFinite()) call.confidence else 0f,
                 resultSummary = outcome.spokenSummary,
                 executionPathUsed = outcome.executionPathUsed,
                 sttLatencyMs = sttLatencyMs,
                 needleLatencyMs = needleLatencyMs,
-                executionLatencyMs = execLatency,
+                executionLatencyMs = execLatencyMs,
                 isReversible = outcome.isReversible,
                 undoPayloadJson = outcome.undoPayloadJson,
                 shortcutActionLabel = outcome.shortcutActionLabel
@@ -123,123 +166,200 @@ class SkyTaskExecutor(
             isGhostMode = isGhostMode
         )
 
-        return outcome.copy(logId = logId)
+        val reallyReversible = outcome.isReversible && logId > 0L
+        outcome.copy(
+            isReversible = reallyReversible,
+            undoPayloadJson = if (reallyReversible) outcome.undoPayloadJson else null,
+            logId = logId
+        )
     }
 
-    suspend fun undoExecutedTask(logId: Long): String {
-        val log = repository.getTaskLogById(logId) ?: return "Task log not found."
-        if (!log.isReversible || log.isUndone || log.undoPayloadJson.isNullOrBlank()) {
-            return "This action cannot be undone."
-        }
-        val json = try {
-            JSONObject(log.undoPayloadJson)
-        } catch (_: Throwable) {
-            return "Invalid undo data."
-        }
-
-        return try {
-            when (log.toolName) {
-                "flashlight" -> {
-                    val prev = json.optBoolean("previousTorch", false)
-                    setTorchInternal(prev)
-                    repository.markTaskLogUndone(logId)
-                    "Undid flashlight (${if (prev) "restored ON" else "turned OFF"})."
-                }
-
-                "volume" -> {
-                    val stream = json.optInt("stream", AudioManager.STREAM_MUSIC)
-                    val prevIndex = json.optInt("previousIndex", 5)
-                    val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                    am.setStreamVolume(stream, prevIndex, 0)
-                    repository.markTaskLogUndone(logId)
-                    "Restored previous volume level."
-                }
-
-                "brightness" -> {
-                    val prevBrightness = json.optInt("previousBrightness", 128)
-                    if (Settings.System.canWrite(context)) {
-                        Settings.System.putInt(
-                            context.contentResolver,
-                            Settings.System.SCREEN_BRIGHTNESS,
-                            prevBrightness
-                        )
-                    }
-                    repository.markTaskLogUndone(logId)
-                    "Restored screen brightness."
-                }
-
-                "do_not_disturb" -> {
-                    val prevFilter = json.optInt(
-                        "previousFilter",
-                        NotificationManager.INTERRUPTION_FILTER_ALL
-                    )
-                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    if (nm.isNotificationPolicyAccessGranted) {
-                        nm.setInterruptionFilter(prevFilter)
-                    }
-                    repository.markTaskLogUndone(logId)
-                    "Restored Do Not Disturb setting."
-                }
-
-                "add_task" -> {
-                    val todoId = json.optLong("todoId", -1L)
-                    if (todoId > 0L) repository.deleteTodo(todoId)
-                    repository.markTaskLogUndone(logId)
-                    "Removed added to-do item."
-                }
-
-                "complete_task" -> {
-                    val todoId = json.optLong("todoId", -1L)
-                    if (todoId > 0L) repository.setTodoCompleted(todoId, false)
-                    repository.markTaskLogUndone(logId)
-                    "Marked to-do item as active again."
-                }
-
-                "take_note" -> {
-                    val noteId = json.optLong("noteId", -1L)
-                    if (noteId > 0L) repository.deleteNote(noteId)
-                    repository.markTaskLogUndone(logId)
-                    "Deleted saved note."
-                }
-
-                "create_calendar_event" -> {
-                    val eventId = json.optLong("eventId", -1L)
-                    if (eventId > 0L) {
-                        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
-                        context.contentResolver.delete(uri, null, null)
-                    }
-                    repository.markTaskLogUndone(logId)
-                    "Removed calendar event."
-                }
-
-                "remember_fact" -> {
-                    val memoryId = json.optLong("memoryId", -1L)
-                    if (memoryId > 0L) repository.deleteMemory(memoryId)
-                    repository.markTaskLogUndone(logId)
-                    "Removed saved memory."
-                }
-
-                "forget_memory" -> {
-                    val content = json.optString("content", "")
-                    val category = json.optString("category", "fact")
-                    if (content.isNotBlank()) {
-                        val restoredId = repository.addMemory(content, category, source = "manual")
-                        if (restoredId > 0L) onMemoryCreatedForEmbedding?.invoke(restoredId, content)
-                    }
-                    repository.markTaskLogUndone(logId)
-                    "Restored forgotten memory."
-                }
-
-                else -> "Undo is not supported for ${log.toolName}."
+    /**
+     * T9 + VC5: Atomically claims the undo slot before mutating state so double-taps cannot
+     * duplicate restores, releases the claim on failure, checks real OS return values, and
+     * respects [isGhostMode] when restoring memories.
+     */
+    suspend fun undoExecutedTask(logId: Long, isGhostMode: Boolean = false): String =
+        withContext(Dispatchers.IO) {
+            val log = repository.getTaskLogById(logId) ?: return@withContext "Task log not found."
+            if (!log.isReversible || log.isUndone || log.undoPayloadJson.isNullOrBlank()) {
+                return@withContext "This action cannot be undone."
             }
-        } catch (e: Throwable) {
-            "Could not complete Undo: ${e.message}"
+            val json = try {
+                JSONObject(log.undoPayloadJson)
+            } catch (_: Throwable) {
+                return@withContext "Invalid undo data."
+            }
+
+            if (!repository.tryClaimTaskLogUndo(logId)) {
+                return@withContext "This action has already been undone."
+            }
+
+            var succeeded = false
+            val message = try {
+                when (log.toolName.lowercase(Locale.ROOT)) {
+                    "flashlight" -> {
+                        val prev = json.optBoolean("previousTorch", false)
+                        succeeded = setTorchInternal(prev)
+                        if (succeeded) {
+                            "Undid flashlight (${if (prev) "restored ON" else "turned OFF"})."
+                        } else {
+                            "Could not restore flashlight state."
+                        }
+                    }
+
+                    "volume" -> {
+                        val stream = json.optInt("stream", AudioManager.STREAM_MUSIC)
+                        val am = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        val maxIdx = am.getStreamMaxVolume(stream).coerceAtLeast(0)
+                        val prevIndex = json.optInt("previousIndex", 0).coerceIn(0, maxIdx)
+                        am.setStreamVolume(stream, prevIndex, 0)
+                        succeeded = true
+                        "Restored previous volume level."
+                    }
+
+                    "brightness" -> {
+                        if (!Settings.System.canWrite(appContext)) {
+                            "Write Settings permission was revoked; could not restore brightness."
+                        } else {
+                            val prevBrightness = json.optInt("previousBrightness", 128).coerceIn(0, 255)
+                            val ok = Settings.System.putInt(
+                                appContext.contentResolver,
+                                Settings.System.SCREEN_BRIGHTNESS,
+                                prevBrightness
+                            )
+                            if (json.has("previousMode")) {
+                                val prevMode = json.optInt(
+                                    "previousMode",
+                                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                                )
+                                Settings.System.putInt(
+                                    appContext.contentResolver,
+                                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                                    prevMode
+                                )
+                            }
+                            succeeded = ok
+                            if (ok) "Restored screen brightness." else "Could not restore screen brightness."
+                        }
+                    }
+
+                    "do_not_disturb" -> {
+                        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        if (!nm.isNotificationPolicyAccessGranted) {
+                            "DND policy access was revoked; could not restore Do Not Disturb."
+                        } else {
+                            val prevFilter = json.optInt(
+                                "previousFilter",
+                                NotificationManager.INTERRUPTION_FILTER_ALL
+                            )
+                            nm.setInterruptionFilter(prevFilter)
+                            succeeded = true
+                            "Restored Do Not Disturb setting."
+                        }
+                    }
+
+                    "add_task" -> {
+                        val todoId = json.optLong("todoId", -1L)
+                        if (todoId > 0L) {
+                            repository.deleteTodo(todoId)
+                            succeeded = true
+                            "Removed added to-do item."
+                        } else {
+                            "Invalid task ID; could not undo."
+                        }
+                    }
+
+                    "complete_task" -> {
+                        val todoId = json.optLong("todoId", -1L)
+                        if (todoId > 0L) {
+                            repository.setTodoCompleted(todoId, false)
+                            succeeded = true
+                            "Marked to-do item as active again."
+                        } else {
+                            "Invalid task ID; could not undo."
+                        }
+                    }
+
+                    "take_note" -> {
+                        val noteId = json.optLong("noteId", -1L)
+                        if (noteId > 0L) {
+                            repository.deleteNote(noteId)
+                            succeeded = true
+                            "Deleted saved note."
+                        } else {
+                            "Invalid note ID; could not undo."
+                        }
+                    }
+
+                    "create_calendar_event" -> {
+                        val eventId = json.optLong("eventId", -1L)
+                        if (eventId <= 0L) {
+                            "Invalid calendar event ID; could not undo."
+                        } else {
+                            val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
+                            val deleted = appContext.contentResolver.delete(uri, null, null)
+                            succeeded = deleted > 0
+                            if (succeeded) "Removed calendar event." else "Calendar event no longer exists."
+                        }
+                    }
+
+                    "remember_fact" -> {
+                        val memoryId = json.optLong("memoryId", -1L)
+                        if (memoryId > 0L) {
+                            repository.deleteMemory(memoryId)
+                            succeeded = true
+                            "Removed saved memory."
+                        } else {
+                            "Invalid memory ID; could not undo."
+                        }
+                    }
+
+                    "forget_memory" -> {
+                        // VC5: Never re-insert or queue embeddings during Ghost Mode.
+                        if (isGhostMode) {
+                            "Ghost Mode is on — exit Ghost Mode to restore this memory."
+                        } else {
+                            val content = json.optString("content", "")
+                            val category = json.optString("category", "fact")
+                            val source = json.optString("source", "manual")
+                            val wasEnabled = json.optBoolean("isEnabled", true)
+                            if (content.isNotBlank()) {
+                                val restoredId = repository.addMemory(content, category, source = source)
+                                if (restoredId > 0L) {
+                                    if (!wasEnabled) {
+                                        repository.setMemoryEnabled(restoredId, false)
+                                    } else {
+                                        onMemoryCreatedForEmbedding?.invoke(restoredId, content)
+                                    }
+                                    succeeded = true
+                                    "Restored forgotten memory."
+                                } else {
+                                    succeeded = restoredId == 0L // already exists
+                                    if (succeeded) "Memory is already saved." else "Could not restore memory."
+                                }
+                            } else {
+                                "Invalid memory content; could not undo."
+                            }
+                        }
+                    }
+
+                    else -> "Undo is not supported for ${log.toolName}."
+                }
+            } catch (e: Throwable) {
+                succeeded = false
+                "Could not complete Undo: ${e.message ?: e.javaClass.simpleName}"
+            }
+
+            if (!succeeded) {
+                repository.releaseTaskLogUndoClaim(logId)
+            }
+            message
         }
-    }
 
     fun launchShortcutAction(toolName: String) {
         try {
-            val intent = when (toolName) {
+            val intent = when (toolName.lowercase(Locale.ROOT)) {
                 "set_alarm" -> Intent(AlarmClock.ACTION_SHOW_ALARMS)
                 "set_timer" -> Intent(AlarmClock.ACTION_SHOW_TIMERS)
                 "navigate_to" -> Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0"))
@@ -247,26 +367,36 @@ class SkyTaskExecutor(
                 else -> null
             }?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (intent != null) {
-                context.startActivity(intent)
+                appContext.startActivity(intent)
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "Shortcut launch failed for $toolName: ${t.javaClass.simpleName}")
         }
     }
 
     private fun runSetAlarm(args: Map<String, String>): TaskExecutionOutcome {
-        val hour = args["hour"]?.toIntOrNull()?.coerceIn(0, 23) ?: 7
-        val minute = args["minute"]?.toIntOrNull()?.coerceIn(0, 59) ?: 0
-        val label = args["label"] ?: "Sky Alarm"
+        val rawHour = args["hour"]?.toIntOrNull()
+        val rawMin = args["minute"]?.toIntOrNull() ?: 0
+        if (rawHour == null || rawHour !in 0..23 || rawMin !in 0..59) {
+            return TaskExecutionOutcome(
+                toolName = "set_alarm",
+                title = "Invalid Alarm Time",
+                spokenSummary = "Please specify a valid alarm time (hour 0–23 and minute 0–59).",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
+        }
+        val label = args["label"]?.trim()?.ifBlank { "Sky Alarm" } ?: "Sky Alarm"
+        val timeFormatted = String.format(Locale.US, "%02d:%02d", rawHour, rawMin)
         val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-            putExtra(AlarmClock.EXTRA_HOUR, hour)
-            putExtra(AlarmClock.EXTRA_MINUTES, minute)
+            putExtra(AlarmClock.EXTRA_HOUR, rawHour)
+            putExtra(AlarmClock.EXTRA_MINUTES, rawMin)
             putExtra(AlarmClock.EXTRA_MESSAGE, label)
             putExtra(AlarmClock.EXTRA_SKIP_UI, true)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return try {
-            context.startActivity(intent)
-            val timeFormatted = String.format(Locale.US, "%02d:%02d", hour, minute)
+            appContext.startActivity(intent)
             TaskExecutionOutcome(
                 toolName = "set_alarm",
                 title = "Alarm Set · $timeFormatted",
@@ -275,12 +405,12 @@ class SkyTaskExecutor(
                 isReversible = false,
                 shortcutActionLabel = "Open Clock"
             )
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
             TaskExecutionOutcome(
                 toolName = "set_alarm",
-                title = "Alarm Set · ${String.format(Locale.US, "%02d:%02d", hour, minute)}",
-                spokenSummary = "Scheduled alarm for ${String.format(Locale.US, "%02d:%02d", hour, minute)}.",
-                executionPathUsed = "AlarmClock Intent",
+                title = "Alarm Failed",
+                spokenSummary = "Could not open Clock app to set alarm: ${t.message ?: t.javaClass.simpleName}.",
+                executionPathUsed = "AlarmClock Intent (failed)",
                 isReversible = false,
                 shortcutActionLabel = "Open Clock"
             )
@@ -288,19 +418,28 @@ class SkyTaskExecutor(
     }
 
     private fun runSetTimer(args: Map<String, String>): TaskExecutionOutcome {
-        val seconds = args["seconds"]?.toIntOrNull()?.coerceAtLeast(1) ?: 60
-        val label = args["label"] ?: "Sky Timer"
+        val seconds = args["seconds"]?.toIntOrNull()
+        if (seconds == null || seconds <= 0 || seconds > 86_400) {
+            return TaskExecutionOutcome(
+                toolName = "set_timer",
+                title = "Invalid Timer Duration",
+                spokenSummary = "Please specify a timer duration between 1 second and 24 hours.",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
+        }
+        val label = args["label"]?.trim()?.ifBlank { "Sky Timer" } ?: "Sky Timer"
+        val mins = seconds / 60
+        val remSec = seconds % 60
+        val durationText = if (mins > 0) "${mins}m ${remSec}s" else "${seconds}s"
         val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
             putExtra(AlarmClock.EXTRA_LENGTH, seconds)
             putExtra(AlarmClock.EXTRA_MESSAGE, label)
             putExtra(AlarmClock.EXTRA_SKIP_UI, true)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val mins = seconds / 60
-        val remSec = seconds % 60
-        val durationText = if (mins > 0) "${mins}m ${remSec}s" else "${seconds}s"
         return try {
-            context.startActivity(intent)
+            appContext.startActivity(intent)
             TaskExecutionOutcome(
                 toolName = "set_timer",
                 title = "Timer Started · $durationText",
@@ -309,27 +448,29 @@ class SkyTaskExecutor(
                 isReversible = false,
                 shortcutActionLabel = "Open Clock"
             )
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
             TaskExecutionOutcome(
                 toolName = "set_timer",
-                title = "Timer Started · $durationText",
-                spokenSummary = "Started $durationText timer.",
-                executionPathUsed = "AlarmClock Timer Intent",
+                title = "Timer Failed",
+                spokenSummary = "Could not open Clock app to start timer: ${t.message ?: t.javaClass.simpleName}.",
+                executionPathUsed = "AlarmClock Timer Intent (failed)",
                 isReversible = false,
                 shortcutActionLabel = "Open Clock"
             )
         }
     }
 
+    // T1: Catch all exceptions, guard Long overflow, never hardcode calendarId=1L, check null URI.
     private fun runCreateCalendarEvent(args: Map<String, String>): TaskExecutionOutcome {
-        val title = args["title"]?.ifBlank { "Sky Event" } ?: "Sky Event"
-        val offsetMins = args["start_offset_minutes"]?.toLongOrNull() ?: 60L
-        val durationMins = args["duration_minutes"]?.toLongOrNull() ?: 30L
+        val title = args["title"]?.trim()?.ifBlank { "Sky Event" } ?: "Sky Event"
+        val offsetMins = (args["start_offset_minutes"]?.toLongOrNull() ?: 60L).coerceIn(-525_600L, 5_256_000L)
+        val durationMins = (args["duration_minutes"]?.toLongOrNull() ?: 30L).coerceIn(1L, 10_080L)
         val startMillis = System.currentTimeMillis() + offsetMins * 60_000L
         val endMillis = startMillis + durationMins * 60_000L
 
         return try {
-            val calendarId = findPrimaryCalendarId() ?: 1L
+            val calendarId = findPrimaryCalendarId()
+                ?: return openCalendarFallback(title, startMillis, endMillis, "No writable calendar found")
             val values = ContentValues().apply {
                 put(CalendarContract.Events.DTSTART, startMillis)
                 put(CalendarContract.Events.DTEND, endMillis)
@@ -337,43 +478,79 @@ class SkyTaskExecutor(
                 put(CalendarContract.Events.CALENDAR_ID, calendarId)
                 put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().id)
             }
-            val uri = context.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
+            val uri = appContext.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
             val eventId = uri?.lastPathSegment?.toLongOrNull() ?: -1L
-            val undoJson = if (eventId > 0L) JSONObject().put("eventId", eventId).toString() else null
+            if (uri == null || eventId <= 0L) {
+                return openCalendarFallback(title, startMillis, endMillis, "Calendar insert returned no event ID")
+            }
+            val undoJson = JSONObject().put("eventId", eventId).toString()
             TaskExecutionOutcome(
                 toolName = "create_calendar_event",
                 title = "Calendar · $title",
                 spokenSummary = "Scheduled \"$title\" on your calendar.",
                 executionPathUsed = "CalendarContract.Events Direct Insert",
-                isReversible = eventId > 0L,
+                isReversible = true,
                 undoPayloadJson = undoJson
             )
         } catch (_: SecurityException) {
-            // Silent fallback to non-blocking Calendar insert intent
-            try {
-                val fallback = Intent(Intent.ACTION_INSERT)
-                    .setData(CalendarContract.Events.CONTENT_URI)
-                    .putExtra(CalendarContract.Events.TITLE, title)
-                    .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMillis)
-                    .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endMillis)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(fallback)
-            } catch (_: Throwable) {
-            }
+            openCalendarFallback(title, startMillis, endMillis, null, missingPermission = "WRITE_CALENDAR")
+        } catch (t: Exception) {
+            openCalendarFallback(title, startMillis, endMillis, t.message ?: t.javaClass.simpleName)
+        }
+    }
+
+    private fun openCalendarFallback(
+        title: String,
+        startMillis: Long,
+        endMillis: Long,
+        reason: String?,
+        missingPermission: String? = null
+    ): TaskExecutionOutcome {
+        return try {
+            val fallback = Intent(Intent.ACTION_INSERT)
+                .setData(CalendarContract.Events.CONTENT_URI)
+                .putExtra(CalendarContract.Events.TITLE, title)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMillis)
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endMillis)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appContext.startActivity(fallback)
             TaskExecutionOutcome(
                 toolName = "create_calendar_event",
                 title = "Calendar · $title",
-                spokenSummary = "Opened calendar entry for \"$title\".",
+                spokenSummary = if (reason != null) {
+                    "Opened Calendar to add \"$title\" ($reason)."
+                } else {
+                    "Opened calendar entry for \"$title\"."
+                },
                 executionPathUsed = "CalendarContract Intent Fallback",
                 isReversible = false,
-                missingPermissionFixAction = "WRITE_CALENDAR"
+                missingPermissionFixAction = missingPermission
+            )
+        } catch (t: Throwable) {
+            TaskExecutionOutcome(
+                toolName = "create_calendar_event",
+                title = "Calendar Failed",
+                spokenSummary = "Could not schedule \"$title\": ${reason ?: t.message ?: "no calendar app available"}.",
+                executionPathUsed = "CalendarContract (failed)",
+                isReversible = false,
+                missingPermissionFixAction = missingPermission
             )
         }
     }
 
+    // T7: Reject blank app_name, rank exact/prefix/word/substring matches, report real launch failures.
     private fun runOpenApp(args: Map<String, String>): TaskExecutionOutcome {
-        val targetName = args["app_name"]?.trim() ?: "Settings"
-        val pm = context.packageManager
+        val targetName = args["app_name"]?.trim() ?: ""
+        if (targetName.isBlank()) {
+            return TaskExecutionOutcome(
+                toolName = "open_app",
+                title = "Missing App Name",
+                spokenSummary = "Which app would you like me to open?",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
+        }
+        val pm = appContext.packageManager
         val mainIntent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
         val resolveList = try {
             pm.queryIntentActivities(mainIntent, 0)
@@ -381,39 +558,73 @@ class SkyTaskExecutor(
             emptyList()
         }
 
-        val matched = resolveList.firstOrNull { info ->
-            val label = info.loadLabel(pm).toString()
-            label.contains(targetName, ignoreCase = true) ||
-                info.activityInfo.packageName.contains(targetName, ignoreCase = true)
-        }
+        val lowerTarget = targetName.lowercase(Locale.ROOT)
+        val matched = resolveList.mapNotNull { info ->
+            val label = try { info.loadLabel(pm).toString() } catch (_: Throwable) { info.activityInfo.packageName }
+            val lowerLabel = label.lowercase(Locale.ROOT)
+            val lowerPkg = info.activityInfo.packageName.lowercase(Locale.ROOT)
+            val words = lowerLabel.split(Regex("[^a-z0-9]+")).filter { it.isNotBlank() }
+            val score = when {
+                lowerLabel == lowerTarget -> 100
+                lowerLabel.startsWith(lowerTarget) -> 85
+                lowerTarget in words -> 75
+                lowerTarget.length >= 2 && lowerLabel.contains(lowerTarget) -> 55
+                lowerTarget.length >= 3 && lowerPkg.substringAfterLast('.') == lowerTarget -> 50
+                else -> 0
+            }
+            if (score > 0) Triple(score, label, info) else null
+        }.maxByOrNull { it.first }
 
         return if (matched != null) {
-            val launchIntent = pm.getLaunchIntentForPackage(matched.activityInfo.packageName)
-            launchIntent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            try {
-                if (launchIntent != null) context.startActivity(launchIntent)
-            } catch (_: Throwable) {
+            val (_, appLabel, info) = matched
+            val launchIntent = pm.getLaunchIntentForPackage(info.activityInfo.packageName)
+            if (launchIntent == null) {
+                return TaskExecutionOutcome(
+                    toolName = "open_app",
+                    title = "Cannot Open $appLabel",
+                    spokenSummary = "\"$appLabel\" does not expose a launchable activity.",
+                    executionPathUsed = "PackageManager Launch (null intent)",
+                    isReversible = false
+                )
             }
-            val appLabel = matched.loadLabel(pm).toString()
-            TaskExecutionOutcome(
-                toolName = "open_app",
-                title = "Opened $appLabel",
-                spokenSummary = "Opening $appLabel.",
-                executionPathUsed = "PackageManager Launch (${matched.activityInfo.packageName})",
-                isReversible = false
-            )
-        } else if (targetName.contains("settings", ignoreCase = true)) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             try {
-                context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            } catch (_: Throwable) {
+                appContext.startActivity(launchIntent)
+                TaskExecutionOutcome(
+                    toolName = "open_app",
+                    title = "Opened $appLabel",
+                    spokenSummary = "Opening $appLabel.",
+                    executionPathUsed = "PackageManager Launch (${info.activityInfo.packageName})",
+                    isReversible = false
+                )
+            } catch (t: Throwable) {
+                TaskExecutionOutcome(
+                    toolName = "open_app",
+                    title = "Failed to Open $appLabel",
+                    spokenSummary = "Could not open $appLabel: ${t.message ?: t.javaClass.simpleName}.",
+                    executionPathUsed = "PackageManager Launch (failed)",
+                    isReversible = false
+                )
             }
-            TaskExecutionOutcome(
-                toolName = "open_app",
-                title = "Opened Settings",
-                spokenSummary = "Opening system Settings.",
-                executionPathUsed = "Settings.ACTION_SETTINGS",
-                isReversible = false
-            )
+        } else if (lowerTarget == "settings" || lowerTarget == "system settings") {
+            try {
+                appContext.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                TaskExecutionOutcome(
+                    toolName = "open_app",
+                    title = "Opened Settings",
+                    spokenSummary = "Opening system Settings.",
+                    executionPathUsed = "Settings.ACTION_SETTINGS",
+                    isReversible = false
+                )
+            } catch (t: Throwable) {
+                TaskExecutionOutcome(
+                    toolName = "open_app",
+                    title = "Settings Failed",
+                    spokenSummary = "Could not open system Settings: ${t.message ?: t.javaClass.simpleName}.",
+                    executionPathUsed = "Settings.ACTION_SETTINGS (failed)",
+                    isReversible = false
+                )
+            }
         } else {
             TaskExecutionOutcome(
                 toolName = "open_app",
@@ -432,21 +643,23 @@ class SkyTaskExecutor(
             .trim()
     }
 
-    /**
-     * Only plain phone numbers may be dialed / texted. Rejects USSD / MMI codes ("*#06#", "*21*..#"),
-     * premium short codes and free text that was never resolved to a contact.
-     */
+    // T16: Allow '+' only at index 0, require 7..15 digits (blocks 4-6 digit short codes even with '+').
     private fun isSafeDialTarget(number: String): Boolean {
         val n = normalizePhoneNumber(number)
         if (n.isEmpty() || n.contains('*') || n.contains('#')) return false
+        if (n.indexOf('+', startIndex = 1) != -1) return false
         if (!n.all { it.isDigit() || it == '+' || it == '-' || it == ' ' || it == '(' || it == ')' }) return false
         val digits = n.count { it.isDigit() }
-        // 7+ digits (or an explicit international "+" prefix): blocks 4-6 digit premium short codes
-        return digits in 7..15 || (n.startsWith("+") && digits in 5..15)
+        return digits in 7..15
+    }
+
+    private fun isEmergencyNumber(raw: String): Boolean {
+        val digitsOnly = normalizePhoneNumber(raw).filter { it.isDigit() }
+        return digitsOnly in EMERGENCY_NUMBERS
     }
 
     private fun hasReadContactsPermission(): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) ==
+        ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_CONTACTS) ==
             PackageManager.PERMISSION_GRANTED
 
     private sealed class ContactLookupResult {
@@ -456,7 +669,20 @@ class SkyTaskExecutor(
         data object NotFound : ContactLookupResult()
     }
 
-    private fun resolveRecipientOutcome(toolName: String, recipient: String): Pair<Pair<String, String>?, TaskExecutionOutcome?> {
+    private fun resolveRecipientOutcome(
+        toolName: String,
+        recipient: String
+    ): Pair<Pair<String, String>?, TaskExecutionOutcome?> {
+        // T16: Never fall through emergency numbers into contact fuzzy matching.
+        if (isEmergencyNumber(recipient)) {
+            return null to TaskExecutionOutcome(
+                toolName = toolName,
+                title = "Emergency Number Blocked",
+                spokenSummary = "Please dial emergency number $recipient directly using your Phone app.",
+                executionPathUsed = "Emergency Safety Gate",
+                isReversible = false
+            )
+        }
         val normalizedRaw = normalizePhoneNumber(recipient)
         if (isSafeDialTarget(normalizedRaw)) {
             return (recipient to normalizedRaw) to null
@@ -474,7 +700,7 @@ class SkyTaskExecutor(
             is ContactLookupResult.Ambiguous -> null to TaskExecutionOutcome(
                 toolName = toolName,
                 title = "Multiple Matches · $recipient",
-                spokenSummary = "Found multiple contacts matching \"$recipient\": ${lookup.candidates.joinToString(", ")}. Please use the full name.",
+                spokenSummary = "Found multiple contacts matching \"$recipient\": ${lookup.candidates.joinToString(", ")}. Please be more specific.",
                 executionPathUsed = "Contacts Lookup (ambiguous)",
                 isReversible = false
             )
@@ -522,7 +748,7 @@ class SkyTaskExecutor(
         return try {
             val callIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(number)}"))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(callIntent)
+            appContext.startActivity(callIntent)
             TaskExecutionOutcome(
                 toolName = "place_call",
                 title = "Calling $label",
@@ -534,28 +760,37 @@ class SkyTaskExecutor(
             try {
                 val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(number)}"))
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(dialIntent)
-            } catch (_: Throwable) {
+                appContext.startActivity(dialIntent)
+                TaskExecutionOutcome(
+                    toolName = "place_call",
+                    title = "Dialing $label",
+                    spokenSummary = "Opened dialer for $label ($number). Grant Phone permission for direct calling.",
+                    executionPathUsed = "Intent.ACTION_DIAL Fallback",
+                    isReversible = false,
+                    missingPermissionFixAction = "CALL_PHONE"
+                )
+            } catch (t: Throwable) {
+                TaskExecutionOutcome(
+                    toolName = "place_call",
+                    title = "Unable to Open Dialer",
+                    spokenSummary = "Could not open phone dialer for $label: ${t.message ?: "no dialer available"}.",
+                    executionPathUsed = "Intent.ACTION_DIAL (failed)",
+                    isReversible = false,
+                    missingPermissionFixAction = "CALL_PHONE"
+                )
             }
-            TaskExecutionOutcome(
-                toolName = "place_call",
-                title = "Dialing $label",
-                spokenSummary = "Opened dialer for $label ($number). Grant Phone permission for direct calling.",
-                executionPathUsed = "Intent.ACTION_DIAL Fallback",
-                isReversible = false,
-                missingPermissionFixAction = "CALL_PHONE"
-            )
         } catch (t: Throwable) {
             TaskExecutionOutcome(
                 toolName = "place_call",
                 title = "Unable to place call",
-                spokenSummary = "Could not open phone dialer for $label: ${t.message ?: "no dialer available"}.",
+                spokenSummary = "Could not place call to $label: ${t.message ?: "no dialer available"}.",
                 executionPathUsed = "Intent.ACTION_CALL (failed)",
                 isReversible = false
             )
         }
     }
 
+    // T6: Separate SecurityException from other failures; verify ACTION_SENDTO launch; don't over-claim delivery.
     private fun runSendSms(args: Map<String, String>): TaskExecutionOutcome {
         val recipient = args["recipient"]?.trim() ?: ""
         val body = args["message"]?.trim() ?: ""
@@ -599,7 +834,7 @@ class SkyTaskExecutor(
         }
         return try {
             val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                context.getSystemService(SmsManager::class.java)
+                appContext.getSystemService(SmsManager::class.java)
             } else {
                 null
             } ?: @Suppress("DEPRECATION") SmsManager.getDefault()
@@ -611,33 +846,59 @@ class SkyTaskExecutor(
             }
             TaskExecutionOutcome(
                 toolName = "send_sms",
-                title = "Sent SMS to $label",
-                spokenSummary = "Sent text to $label: \"$body\".",
-                executionPathUsed = "SmsManager.sendTextMessage",
+                title = "Queued SMS to $label",
+                spokenSummary = "Handed SMS to your carrier for $label: \"$body\".",
+                executionPathUsed = "SmsManager.sendTextMessage (no delivery receipt)",
                 isReversible = false
             )
-        } catch (_: Throwable) {
-            try {
-                val smsIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(number)}"))
-                    .putExtra("sms_body", body)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(smsIntent)
-            } catch (_: Throwable) {
-            }
+        } catch (_: SecurityException) {
+            openSmsComposerFallback(label, number, body, missingPermission = "SEND_SMS")
+        } catch (t: Throwable) {
+            TaskExecutionOutcome(
+                toolName = "send_sms",
+                title = "SMS Failed",
+                spokenSummary = "Could not send SMS to $label: ${t.message ?: t.javaClass.simpleName}.",
+                executionPathUsed = "SmsManager (failed)",
+                isReversible = false
+            )
+        }
+    }
+
+    private fun openSmsComposerFallback(
+        label: String,
+        number: String,
+        body: String,
+        missingPermission: String?
+    ): TaskExecutionOutcome {
+        return try {
+            val smsIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(number)}"))
+                .putExtra("sms_body", body)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appContext.startActivity(smsIntent)
             TaskExecutionOutcome(
                 toolName = "send_sms",
                 title = "SMS · $label",
-                spokenSummary = "Prepared SMS to $label.",
+                spokenSummary = "Opened messaging app with draft SMS to $label.",
                 executionPathUsed = "Intent.ACTION_SENDTO Fallback",
                 isReversible = false,
-                missingPermissionFixAction = "SEND_SMS"
+                missingPermissionFixAction = missingPermission
+            )
+        } catch (t: Throwable) {
+            TaskExecutionOutcome(
+                toolName = "send_sms",
+                title = "SMS Unavailable",
+                spokenSummary = "Could not open messaging app for $label: ${t.message ?: "no SMS app available"}.",
+                executionPathUsed = "Intent.ACTION_SENDTO (failed)",
+                isReversible = false,
+                missingPermissionFixAction = missingPermission
             )
         }
     }
 
     private fun runFlashlight(args: Map<String, String>): TaskExecutionOutcome {
+        ensureTorchCallback()
         val previous = currentTorchState
-        val stateArg = args["state"]?.lowercase() ?: "toggle"
+        val stateArg = args["state"]?.lowercase(Locale.ROOT) ?: "toggle"
         val target = when (stateArg) {
             "on" -> true
             "off" -> false
@@ -647,7 +908,7 @@ class SkyTaskExecutor(
         val undoJson = JSONObject().put("previousTorch", previous).toString()
         return TaskExecutionOutcome(
             toolName = "flashlight",
-            title = "Flashlight ${if (target) "ON" else "OFF"}",
+            title = if (ok) "Flashlight ${if (target) "ON" else "OFF"}" else "Flashlight Unavailable",
             spokenSummary = if (ok) {
                 "Turned flashlight ${if (target) "on" else "off"}."
             } else {
@@ -661,7 +922,7 @@ class SkyTaskExecutor(
 
     private fun setTorchInternal(enabled: Boolean): Boolean {
         return try {
-            val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return false
+            val cm = appContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return false
             val ids = cm.cameraIdList
             val backWithFlash = ids.firstOrNull { id ->
                 val chars = cm.getCameraCharacteristics(id)
@@ -678,16 +939,17 @@ class SkyTaskExecutor(
         }
     }
 
+    // T8: Surface SecurityException (e.g., DND blocking STREAM_RING) honestly instead of faking success.
     private fun runVolume(args: Map<String, String>): TaskExecutionOutcome {
         val pct = args["level_percent"]?.toIntOrNull()?.coerceIn(0, 100) ?: 50
-        val streamArg = args["stream"]?.lowercase() ?: "media"
+        val streamArg = args["stream"]?.lowercase(Locale.ROOT) ?: "media"
         val streamType = when (streamArg) {
             "ring" -> AudioManager.STREAM_RING
             "alarm" -> AudioManager.STREAM_ALARM
             else -> AudioManager.STREAM_MUSIC
         }
         return try {
-            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val am = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val prevIndex = am.getStreamVolume(streamType)
             val maxIndex = am.getStreamMaxVolume(streamType).coerceAtLeast(1)
             val targetIndex = ((pct / 100.0) * maxIndex).toInt().coerceIn(0, maxIndex)
@@ -704,32 +966,80 @@ class SkyTaskExecutor(
                 isReversible = true,
                 undoPayloadJson = undoJson
             )
-        } catch (_: Throwable) {
+        } catch (_: SecurityException) {
             TaskExecutionOutcome(
                 toolName = "volume",
-                title = "Volume · $pct%",
-                spokenSummary = "Adjusted volume to $pct percent.",
-                executionPathUsed = "AudioManager",
+                title = "Volume Blocked by DND",
+                spokenSummary = "Grant Do Not Disturb policy access to adjust $streamArg volume.",
+                executionPathUsed = "AudioManager (SecurityException)",
+                isReversible = false,
+                missingPermissionFixAction = "DND_POLICY"
+            )
+        } catch (t: Throwable) {
+            TaskExecutionOutcome(
+                toolName = "volume",
+                title = "Volume Failed",
+                spokenSummary = "Could not adjust $streamArg volume: ${t.message ?: t.javaClass.simpleName}.",
+                executionPathUsed = "AudioManager (failed)",
                 isReversible = false
             )
         }
     }
 
+    // T11: Catch TOCTOU/OEM errors, check putInt boolean return, switch off auto-brightness and save mode for undo.
     private fun runBrightness(args: Map<String, String>): TaskExecutionOutcome {
         val pct = args["level_percent"]?.toIntOrNull()?.coerceIn(0, 100) ?: 75
         val targetVal = ((pct / 100.0) * 255).toInt().coerceIn(1, 255)
-        val prevVal = try {
-            Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
-        } catch (_: Throwable) {
-            128
+        if (!Settings.System.canWrite(appContext)) {
+            return TaskExecutionOutcome(
+                toolName = "brightness",
+                title = "Brightness · Permission Needed",
+                spokenSummary = "Write Settings permission is needed to change brightness silently.",
+                executionPathUsed = "Fallback (Missing WRITE_SETTINGS)",
+                isReversible = false,
+                missingPermissionFixAction = "WRITE_SETTINGS"
+            )
         }
-        return if (Settings.System.canWrite(context)) {
-            Settings.System.putInt(
-                context.contentResolver,
+        return try {
+            val prevVal = Settings.System.getInt(appContext.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+            val prevMode = Settings.System.getInt(
+                appContext.contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+            )
+            var switchedToManual = false
+            if (prevMode == Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC) {
+                switchedToManual = Settings.System.putInt(
+                    appContext.contentResolver,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                )
+            }
+            val ok = Settings.System.putInt(
+                appContext.contentResolver,
                 Settings.System.SCREEN_BRIGHTNESS,
                 targetVal
             )
-            val undoJson = JSONObject().put("previousBrightness", prevVal).toString()
+            if (!ok) {
+                if (switchedToManual) {
+                    Settings.System.putInt(
+                        appContext.contentResolver,
+                        Settings.System.SCREEN_BRIGHTNESS_MODE,
+                        prevMode
+                    )
+                }
+                return TaskExecutionOutcome(
+                    toolName = "brightness",
+                    title = "Brightness Failed",
+                    spokenSummary = "System refused to update screen brightness.",
+                    executionPathUsed = "Settings.System.SCREEN_BRIGHTNESS (false)",
+                    isReversible = false
+                )
+            }
+            val undoJson = JSONObject()
+                .put("previousBrightness", prevVal)
+                .put("previousMode", prevMode)
+                .toString()
             TaskExecutionOutcome(
                 toolName = "brightness",
                 title = "Brightness · $pct%",
@@ -738,23 +1048,52 @@ class SkyTaskExecutor(
                 isReversible = true,
                 undoPayloadJson = undoJson
             )
-        } else {
+        } catch (_: SecurityException) {
             TaskExecutionOutcome(
                 toolName = "brightness",
-                title = "Brightness · $pct%",
-                spokenSummary = "Write Settings permission is needed to change brightness silently.",
-                executionPathUsed = "Fallback (Missing WRITE_SETTINGS)",
+                title = "Brightness · Permission Needed",
+                spokenSummary = "Write Settings permission is required to change brightness.",
+                executionPathUsed = "Settings.System (SecurityException)",
                 isReversible = false,
                 missingPermissionFixAction = "WRITE_SETTINGS"
+            )
+        } catch (t: Throwable) {
+            TaskExecutionOutcome(
+                toolName = "brightness",
+                title = "Brightness Failed",
+                spokenSummary = "Could not set screen brightness: ${t.message ?: t.javaClass.simpleName}.",
+                executionPathUsed = "Settings.System (failed)",
+                isReversible = false
             )
         }
     }
 
+    // T11: Validate "on" vs "off" explicitly and catch TOCTOU/OEM errors.
     private fun runDoNotDisturb(args: Map<String, String>): TaskExecutionOutcome {
-        val state = args["state"]?.lowercase() ?: "on"
-        val enableDnd = state == "on"
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        return if (nm.isNotificationPolicyAccessGranted) {
+        val state = args["state"]?.trim()?.lowercase(Locale.ROOT) ?: "on"
+        val enableDnd = when (state) {
+            "on", "enable", "enabled", "true" -> true
+            "off", "disable", "disabled", "false" -> false
+            else -> return TaskExecutionOutcome(
+                toolName = "do_not_disturb",
+                title = "Do Not Disturb",
+                spokenSummary = "Specify \"on\" or \"off\" for Do Not Disturb.",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
+        }
+        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (!nm.isNotificationPolicyAccessGranted) {
+            return TaskExecutionOutcome(
+                toolName = "do_not_disturb",
+                title = "Do Not Disturb",
+                spokenSummary = "DND policy access is required to toggle Do Not Disturb silently.",
+                executionPathUsed = "Fallback (Missing DND Policy Access)",
+                isReversible = false,
+                missingPermissionFixAction = "DND_POLICY"
+            )
+        }
+        return try {
             val prevFilter = nm.currentInterruptionFilter
             val targetFilter = if (enableDnd) {
                 NotificationManager.INTERRUPTION_FILTER_PRIORITY
@@ -771,36 +1110,40 @@ class SkyTaskExecutor(
                 isReversible = true,
                 undoPayloadJson = undoJson
             )
-        } else {
+        } catch (_: SecurityException) {
             TaskExecutionOutcome(
                 toolName = "do_not_disturb",
                 title = "Do Not Disturb",
-                spokenSummary = "DND policy access is required to toggle Do Not Disturb silently.",
-                executionPathUsed = "Fallback (Missing DND Policy Access)",
+                spokenSummary = "DND policy access was denied.",
+                executionPathUsed = "NotificationManager (SecurityException)",
                 isReversible = false,
                 missingPermissionFixAction = "DND_POLICY"
+            )
+        } catch (t: Throwable) {
+            TaskExecutionOutcome(
+                toolName = "do_not_disturb",
+                title = "Do Not Disturb Failed",
+                spokenSummary = "Could not update Do Not Disturb: ${t.message ?: t.javaClass.simpleName}.",
+                executionPathUsed = "NotificationManager (failed)",
+                isReversible = false
             )
         }
     }
 
-    /**
-     * Wi-Fi Toggle:
-     *  1. Best-effort Quick Settings tile actuation via SkyAccessibilityService when enabled.
-     *  2. Guaranteed fallback to `Settings.Panel.ACTION_INTERNET_CONNECTIVITY` on API 30+
-     *     (and `Settings.Panel.ACTION_WIFI` on API 29).
-     *  Explicitly states which path was used in `executionPathUsed` and `spokenSummary`.
-     */
+    // T3 + T8: Only use blind QS tile click when "toggle" is requested; for explicit on/off open panel honestly.
     private fun runWifiToggle(args: Map<String, String>): TaskExecutionOutcome {
-        val targetState = args["state"] ?: "toggle"
-        val a11yUsed = SkyAccessibilityService.tryToggleQuickSettingTile("Wi-Fi", "Internet")
-        if (a11yUsed) {
-            return TaskExecutionOutcome(
-                toolName = "wifi_toggle",
-                title = "Wi-Fi ($targetState)",
-                spokenSummary = "Toggled Wi-Fi via Sky Accessibility Quick Settings.",
-                executionPathUsed = "Accessibility Quick Settings Tile",
-                isReversible = false
-            )
+        val targetState = args["state"]?.trim()?.lowercase(Locale.ROOT) ?: "toggle"
+        if (targetState == "toggle") {
+            val a11yUsed = SkyAccessibilityService.tryToggleQuickSettingTile("Wi-Fi", "Internet")
+            if (a11yUsed) {
+                return TaskExecutionOutcome(
+                    toolName = "wifi_toggle",
+                    title = "Wi-Fi Toggled",
+                    spokenSummary = "Toggled Wi-Fi tile in Quick Settings.",
+                    executionPathUsed = "Accessibility Quick Settings Tile",
+                    isReversible = false
+                )
+            }
         }
 
         val panelAction = when {
@@ -820,124 +1163,209 @@ class SkyTaskExecutor(
             else -> "Settings.ACTION_WIFI_SETTINGS"
         }
 
-        try {
-            context.startActivity(Intent(panelAction).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (_: Throwable) {
-        }
-
-        return TaskExecutionOutcome(
-            toolName = "wifi_toggle",
-            title = "Wi-Fi Connectivity Panel",
-            spokenSummary = "Opened Wi-Fi connectivity slice ($pathLabel fallback).",
-            executionPathUsed = pathLabel,
-            isReversible = false,
-            missingPermissionFixAction = if (!SkyAccessibilityService.isInstanceConnected()) "ACCESSIBILITY" else null
-        )
-    }
-
-    /**
-     * Bluetooth Toggle:
-     *  1. Best-effort Quick Settings tile actuation via SkyAccessibilityService when enabled.
-     *  2. Guaranteed fallback to `Settings.ACTION_BLUETOOTH_SETTINGS`
-     *     (`BluetoothAdapter.enable()` is a no-op on targetSdk 33+ and is intentionally not used).
-     *  Explicitly states which path was used.
-     */
-    private fun runBluetoothToggle(args: Map<String, String>): TaskExecutionOutcome {
-        val targetState = args["state"] ?: "toggle"
-        val a11yUsed = SkyAccessibilityService.tryToggleQuickSettingTile("Bluetooth")
-        if (a11yUsed) {
-            return TaskExecutionOutcome(
-                toolName = "bluetooth_toggle",
-                title = "Bluetooth ($targetState)",
-                spokenSummary = "Toggled Bluetooth via Sky Accessibility Quick Settings.",
-                executionPathUsed = "Accessibility Quick Settings Tile",
+        return try {
+            appContext.startActivity(Intent(panelAction).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            TaskExecutionOutcome(
+                toolName = "wifi_toggle",
+                title = "Wi-Fi Connectivity Panel",
+                spokenSummary = if (targetState == "on" || targetState == "off") {
+                    "Opened Wi-Fi panel so you can turn Wi-Fi $targetState safely."
+                } else {
+                    "Opened Wi-Fi connectivity panel."
+                },
+                executionPathUsed = pathLabel,
+                isReversible = false,
+                missingPermissionFixAction = if (targetState == "toggle" && !SkyAccessibilityService.isInstanceConnected()) "ACCESSIBILITY" else null
+            )
+        } catch (t: Throwable) {
+            TaskExecutionOutcome(
+                toolName = "wifi_toggle",
+                title = "Wi-Fi Panel Failed",
+                spokenSummary = "Could not open Wi-Fi settings: ${t.message ?: t.javaClass.simpleName}.",
+                executionPathUsed = "$pathLabel (failed)",
                 isReversible = false
             )
         }
+    }
 
-        try {
-            context.startActivity(
-                Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        } catch (_: Throwable) {
+    // T3 + T8: Same honest behavior for Bluetooth.
+    private fun runBluetoothToggle(args: Map<String, String>): TaskExecutionOutcome {
+        val targetState = args["state"]?.trim()?.lowercase(Locale.ROOT) ?: "toggle"
+        if (targetState == "toggle") {
+            val a11yUsed = SkyAccessibilityService.tryToggleQuickSettingTile("Bluetooth")
+            if (a11yUsed) {
+                return TaskExecutionOutcome(
+                    toolName = "bluetooth_toggle",
+                    title = "Bluetooth Toggled",
+                    spokenSummary = "Toggled Bluetooth tile in Quick Settings.",
+                    executionPathUsed = "Accessibility Quick Settings Tile",
+                    isReversible = false
+                )
+            }
         }
 
-        return TaskExecutionOutcome(
-            toolName = "bluetooth_toggle",
-            title = "Bluetooth Settings",
-            spokenSummary = "Opened Bluetooth settings (Settings.ACTION_BLUETOOTH_SETTINGS fallback).",
-            executionPathUsed = "Settings.ACTION_BLUETOOTH_SETTINGS",
-            isReversible = false,
-            missingPermissionFixAction = if (!SkyAccessibilityService.isInstanceConnected()) "ACCESSIBILITY" else null
-        )
+        return try {
+            appContext.startActivity(
+                Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            TaskExecutionOutcome(
+                toolName = "bluetooth_toggle",
+                title = "Bluetooth Settings",
+                spokenSummary = if (targetState == "on" || targetState == "off") {
+                    "Opened Bluetooth settings so you can turn Bluetooth $targetState safely."
+                } else {
+                    "Opened Bluetooth settings."
+                },
+                executionPathUsed = "Settings.ACTION_BLUETOOTH_SETTINGS",
+                isReversible = false,
+                missingPermissionFixAction = if (targetState == "toggle" && !SkyAccessibilityService.isInstanceConnected()) "ACCESSIBILITY" else null
+            )
+        } catch (t: Throwable) {
+            TaskExecutionOutcome(
+                toolName = "bluetooth_toggle",
+                title = "Bluetooth Settings Failed",
+                spokenSummary = "Could not open Bluetooth settings: ${t.message ?: t.javaClass.simpleName}.",
+                executionPathUsed = "Settings.ACTION_BLUETOOTH_SETTINGS (failed)",
+                isReversible = false
+            )
+        }
     }
 
     private fun runNavigateTo(args: Map<String, String>): TaskExecutionOutcome {
-        val dest = args["destination"]?.trim() ?: "Home"
-        val uri = Uri.parse("geo:0,0?q=${Uri.encode(dest)}")
-        try {
-            context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (_: Throwable) {
+        val dest = args["destination"]?.trim() ?: ""
+        if (dest.isBlank()) {
+            return TaskExecutionOutcome(
+                toolName = "navigate_to",
+                title = "Missing Destination",
+                spokenSummary = "Where would you like to navigate?",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
         }
-        return TaskExecutionOutcome(
-            toolName = "navigate_to",
-            title = "Navigate · $dest",
-            spokenSummary = "Starting navigation to $dest.",
-            executionPathUsed = "Geo Navigation Intent",
-            isReversible = false,
-            shortcutActionLabel = "Open Maps"
-        )
+        val uri = Uri.parse("geo:0,0?q=${Uri.encode(dest)}")
+        return try {
+            appContext.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            TaskExecutionOutcome(
+                toolName = "navigate_to",
+                title = "Navigate · $dest",
+                spokenSummary = "Starting navigation to $dest.",
+                executionPathUsed = "Geo Navigation Intent",
+                isReversible = false,
+                shortcutActionLabel = "Open Maps"
+            )
+        } catch (t: Throwable) {
+            TaskExecutionOutcome(
+                toolName = "navigate_to",
+                title = "Navigation Failed",
+                spokenSummary = "No maps app could open \"$dest\": ${t.message ?: t.javaClass.simpleName}.",
+                executionPathUsed = "Geo Navigation Intent (failed)",
+                isReversible = false,
+                shortcutActionLabel = "Open Maps"
+            )
+        }
     }
 
     private fun runWebSearch(args: Map<String, String>): TaskExecutionOutcome {
         val query = args["query"]?.trim() ?: ""
-        val uri = Uri.parse("https://www.google.com/search?q=${Uri.encode(query)}")
-        try {
-            context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (_: Throwable) {
+        if (query.isBlank()) {
+            return TaskExecutionOutcome(
+                toolName = "web_search",
+                title = "Missing Search Query",
+                spokenSummary = "What would you like me to search for?",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
         }
-        return TaskExecutionOutcome(
-            toolName = "web_search",
-            title = "Web Search · $query",
-            spokenSummary = "Searching the web for \"$query\".",
-            executionPathUsed = "Browser Search Intent",
-            isReversible = false,
-            shortcutActionLabel = "Open Browser"
-        )
+        val uri = Uri.parse("https://www.google.com/search?q=${Uri.encode(query)}")
+        return try {
+            appContext.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            TaskExecutionOutcome(
+                toolName = "web_search",
+                title = "Web Search · $query",
+                spokenSummary = "Searching the web for \"$query\".",
+                executionPathUsed = "Browser Search Intent",
+                isReversible = false,
+                shortcutActionLabel = "Open Browser"
+            )
+        } catch (t: Throwable) {
+            TaskExecutionOutcome(
+                toolName = "web_search",
+                title = "Web Search Failed",
+                spokenSummary = "No browser app could open the search: ${t.message ?: t.javaClass.simpleName}.",
+                executionPathUsed = "Browser Search Intent (failed)",
+                isReversible = false,
+                shortcutActionLabel = "Open Browser"
+            )
+        }
     }
 
     private fun runMediaControl(args: Map<String, String>): TaskExecutionOutcome {
-        val action = args["action"]?.lowercase() ?: "play_pause"
+        val action = args["action"]?.trim()?.lowercase(Locale.ROOT) ?: "play_pause"
         val keyCode = when (action) {
+            "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
+            "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
             "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
             "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
-            else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            "play_pause" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            else -> return TaskExecutionOutcome(
+                toolName = "media_control",
+                title = "Media Control",
+                spokenSummary = "Unsupported media command \"$action\".",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
         }
-        try {
-            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        return try {
+            val am = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
             am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
-        } catch (_: Throwable) {
+            TaskExecutionOutcome(
+                toolName = "media_control",
+                title = "Media · ${action.replace("_", " ").uppercase(Locale.ROOT)}",
+                spokenSummary = "Sent media $action command.",
+                executionPathUsed = "AudioManager.dispatchMediaKeyEvent",
+                isReversible = false
+            )
+        } catch (t: Throwable) {
+            TaskExecutionOutcome(
+                toolName = "media_control",
+                title = "Media Control Failed",
+                spokenSummary = "Could not send media command: ${t.message ?: t.javaClass.simpleName}.",
+                executionPathUsed = "AudioManager.dispatchMediaKeyEvent (failed)",
+                isReversible = false
+            )
         }
-        return TaskExecutionOutcome(
-            toolName = "media_control",
-            title = "Media · ${action.replace("_", " ").uppercase()}",
-            spokenSummary = "Sent media $action command.",
-            executionPathUsed = "AudioManager.dispatchMediaKeyEvent",
-            isReversible = false
-        )
     }
 
-    private suspend fun runAddTask(args: Map<String, String>): TaskExecutionOutcome {
-        val title = args["title"]?.trim()?.ifBlank { "Untitled task" } ?: "Untitled task"
+    private suspend fun runAddTask(args: Map<String, String>, isGhostMode: Boolean): TaskExecutionOutcome {
+        val title = args["title"]?.trim() ?: ""
+        if (title.isBlank()) {
+            return TaskExecutionOutcome(
+                toolName = "add_task",
+                title = "Empty Task",
+                spokenSummary = "What task would you like to add?",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
+        }
+        if (isGhostMode) {
+            return TaskExecutionOutcome(
+                toolName = "add_task",
+                title = "Ghost Mode Active",
+                spokenSummary = "Ghost Mode is on — I didn't save \"$title\" to your To-Do list.",
+                executionPathUsed = "Ghost Mode Privacy Gate",
+                isReversible = false
+            )
+        }
         val todoId = repository.addTodo(title)
-        val undoJson = JSONObject().put("todoId", todoId).toString()
+        val ok = todoId > 0L
+        val undoJson = if (ok) JSONObject().put("todoId", todoId).toString() else null
         return TaskExecutionOutcome(
             toolName = "add_task",
-            title = "Added To-Do · $title",
-            spokenSummary = "Added \"$title\" to Today's tasks.",
+            title = if (ok) "Added To-Do · $title" else "Task Save Failed",
+            spokenSummary = if (ok) "Added \"$title\" to Today's tasks." else "Could not save task.",
             executionPathUsed = "Room TodoItemEntity Insert",
-            isReversible = true,
+            isReversible = ok,
             undoPayloadJson = undoJson
         )
     }
@@ -948,7 +1376,8 @@ class SkyTaskExecutor(
             "You have no pending tasks for today."
         } else {
             val top = todos.take(4).joinToString(", ") { it.title }
-            "You have ${todos.size} pending task${if (todos.size == 1) "" else "s"}: $top."
+            val extra = if (todos.size > 4) " and ${todos.size - 4} more" else ""
+            "You have ${todos.size} pending task${if (todos.size == 1) "" else "s"}: $top$extra."
         }
         return TaskExecutionOutcome(
             toolName = "list_tasks",
@@ -959,12 +1388,21 @@ class SkyTaskExecutor(
         )
     }
 
+    // T2: Never complete an unrelated task when target is blank or matches nothing.
     private suspend fun runCompleteTask(args: Map<String, String>): TaskExecutionOutcome {
         val target = args["title"]?.trim() ?: ""
-        val todos = repository.getTodosSnapshot()
-        val match = todos.firstOrNull {
-            !it.isCompleted && it.title.contains(target, ignoreCase = true)
-        } ?: todos.firstOrNull { !it.isCompleted }
+        if (target.isBlank()) {
+            return TaskExecutionOutcome(
+                toolName = "complete_task",
+                title = "Complete Task",
+                spokenSummary = "Tell me which task you'd like to mark complete.",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
+        }
+        val todos = repository.getTodosSnapshot().filter { !it.isCompleted }
+        val match = todos.firstOrNull { it.title.equals(target, ignoreCase = true) }
+            ?: todos.firstOrNull { it.title.contains(target, ignoreCase = true) }
 
         return if (match != null) {
             repository.setTodoCompleted(match.id, true)
@@ -980,7 +1418,7 @@ class SkyTaskExecutor(
         } else {
             TaskExecutionOutcome(
                 toolName = "complete_task",
-                title = "Complete Task",
+                title = "Task Not Found",
                 spokenSummary = "No matching active task found for \"$target\".",
                 executionPathUsed = "Room TodoItemEntity Lookup",
                 isReversible = false
@@ -988,43 +1426,79 @@ class SkyTaskExecutor(
         }
     }
 
+    // T13: Skip Room write completely in Ghost Mode and use safeTake(36).
     private suspend fun runTakeNote(
         args: Map<String, String>,
         isGhostMode: Boolean
     ): TaskExecutionOutcome {
-        val body = args["body"]?.trim()?.ifBlank { "Empty note" } ?: "Empty note"
-        val title = body.take(36)
+        val body = args["body"]?.trim() ?: ""
+        if (body.isBlank()) {
+            return TaskExecutionOutcome(
+                toolName = "take_note",
+                title = "Empty Note",
+                spokenSummary = "What should the note say?",
+                executionPathUsed = "Validation (blocked)",
+                isReversible = false
+            )
+        }
+        if (isGhostMode) {
+            return TaskExecutionOutcome(
+                toolName = "take_note",
+                title = "Ghost Mode Active",
+                spokenSummary = "Ghost Mode is on — I didn't save that note.",
+                executionPathUsed = "Ghost Mode Privacy Gate",
+                isReversible = false
+            )
+        }
+        val title = body.safeTake(36)
         val noteId = repository.addNote(title = title, body = body)
-        if (!isGhostMode && noteId > 0L) {
+        val ok = noteId > 0L
+        if (ok) {
             onNoteCreatedForEmbedding?.invoke(noteId, body)
         }
-        val undoJson = JSONObject().put("noteId", noteId).toString()
+        val undoJson = if (ok) JSONObject().put("noteId", noteId).toString() else null
         return TaskExecutionOutcome(
             toolName = "take_note",
-            title = "Saved Note",
-            spokenSummary = "Saved note: \"$body\".",
+            title = if (ok) "Saved Note" else "Note Save Failed",
+            spokenSummary = if (ok) "Saved note: \"$body\"." else "Could not save note.",
             executionPathUsed = "Room NoteEntity + Chunked needle_embed Queue",
-            isReversible = true,
+            isReversible = ok,
             undoPayloadJson = undoJson
         )
     }
 
+    // T18: Never fabricate 85%; show negative/0C temps when broadcast includes them.
     private fun runBatteryStatus(): TaskExecutionOutcome {
-        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val tempTenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
-        val pct = if (level >= 0 && scale > 0) (level * 100) / scale else 85
+        val intent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            ?: return TaskExecutionOutcome(
+                toolName = "battery_status",
+                title = "Battery Unavailable",
+                spokenSummary = "Could not read battery status from the system.",
+                executionPathUsed = "BatteryManager Sticky Broadcast (null)",
+                isReversible = false
+            )
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val hasTemp = intent.hasExtra(BatteryManager.EXTRA_TEMPERATURE)
+        val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+        if (level < 0 || scale <= 0) {
+            return TaskExecutionOutcome(
+                toolName = "battery_status",
+                title = "Battery Unknown",
+                spokenSummary = "Battery percentage is unavailable right now.",
+                executionPathUsed = "BatteryManager Sticky Broadcast (incomplete)",
+                isReversible = false
+            )
+        }
+        val pct = (level * 100) / scale
         val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
             status == BatteryManager.BATTERY_STATUS_FULL
-        val tempC = tempTenths / 10.0
-        val summary = "Battery is at $pct percent${if (isCharging) " and charging" else ""}" +
-            if (tempC > 0) " (${String.format(Locale.US, "%.1f°C", tempC)})." else "."
+        val tempPart = if (hasTemp) " (${String.format(Locale.US, "%.1f°C", tempTenths / 10.0)})" else ""
         return TaskExecutionOutcome(
             toolName = "battery_status",
-            title = "Battery · $pct% ${if (isCharging) "(Charging)" else ""}",
-            spokenSummary = summary,
+            title = "Battery · $pct%${if (isCharging) " (Charging)" else ""}",
+            spokenSummary = "Battery is at $pct percent${if (isCharging) " and charging" else ""}$tempPart.",
             executionPathUsed = "BatteryManager Sticky Broadcast",
             isReversible = false
         )
@@ -1047,7 +1521,8 @@ class SkyTaskExecutor(
         isGhostMode: Boolean
     ): TaskExecutionOutcome {
         val content = args["content"]?.trim() ?: ""
-        val category = args["category"]?.trim()?.ifBlank { "fact" } ?: "fact"
+        val category = args["category"]?.trim()?.lowercase(Locale.ROOT)
+            ?.takeIf { it in VALID_MEMORY_CATEGORIES } ?: "fact"
         if (content.isBlank()) {
             return TaskExecutionOutcome(
                 toolName = "remember_fact",
@@ -1067,31 +1542,47 @@ class SkyTaskExecutor(
             )
         }
         val id = repository.addMemory(content = content, category = category, source = "assistant")
+        if (id == 0L) {
+            return TaskExecutionOutcome(
+                toolName = "remember_fact",
+                title = "Already Remembered",
+                spokenSummary = "I already have that saved in Memory.",
+                executionPathUsed = "Room MemoryEntity Dedup",
+                isReversible = false
+            )
+        }
         if (id > 0L) {
             onMemoryCreatedForEmbedding?.invoke(id, content)
         }
-        val undoJson = JSONObject().put("memoryId", id).toString()
+        val undoJson = if (id > 0L) JSONObject().put("memoryId", id).toString() else null
         return TaskExecutionOutcome(
             toolName = "remember_fact",
-            title = "Saved to Memory (${category.replaceFirstChar { it.uppercase() }})",
+            title = "Saved to Memory (${category.replaceFirstChar { it.uppercase(Locale.ROOT) }})",
             spokenSummary = "I'll remember that: \"$content\".",
             executionPathUsed = "Room MemoryEntity + needle_embed",
             isReversible = id > 0L,
-            undoPayloadJson = if (id > 0L) undoJson else null
+            undoPayloadJson = undoJson
         )
     }
 
+    // T20: Distinguish filter mismatch vs empty memory list; note omitted count.
     private suspend fun runRecallMemory(args: Map<String, String>): TaskExecutionOutcome {
-        val filter = args["query"]?.trim()?.lowercase() ?: ""
+        val filter = args["query"]?.trim()?.lowercase(Locale.ROOT) ?: ""
         val all = repository.getMemoriesSnapshot().filter { it.isEnabled }
         val matches = if (filter.isBlank()) all else all.filter {
-            it.content.lowercase().contains(filter) || it.category.lowercase().contains(filter)
+            it.content.lowercase(Locale.ROOT).contains(filter) ||
+                it.category.lowercase(Locale.ROOT).contains(filter)
         }
-        val summary = if (matches.isEmpty()) {
-            "I don't have any saved memories yet. Say \"Remember that...\" or open Memory in the menu."
-        } else {
-            val bullets = matches.take(8).joinToString("\n") { "• ${it.content}" }
-            "Here's what I remember (${matches.size}):\n$bullets"
+        val summary = when {
+            all.isEmpty() ->
+                "I don't have any saved memories yet. Say \"Remember that...\" or open Memory in the menu."
+            matches.isEmpty() ->
+                "I couldn't find any saved memories matching \"$filter\"."
+            else -> {
+                val bullets = matches.take(8).joinToString("\n") { "• ${it.content}" }
+                val extra = if (matches.size > 8) "\n…and ${matches.size - 8} more." else ""
+                "Here's what I remember (${matches.size}):\n$bullets$extra"
+            }
         }
         return TaskExecutionOutcome(
             toolName = "recall_memory",
@@ -1102,7 +1593,11 @@ class SkyTaskExecutor(
         )
     }
 
-    private suspend fun runForgetMemory(args: Map<String, String>): TaskExecutionOutcome {
+    // T12: Respect Ghost Mode, match enabled memories only, avoid deleting ambiguous matches, keep 2-char tokens.
+    private suspend fun runForgetMemory(
+        args: Map<String, String>,
+        isGhostMode: Boolean
+    ): TaskExecutionOutcome {
         val target = args["query"]?.trim() ?: ""
         if (target.isBlank()) {
             return TaskExecutionOutcome(
@@ -1113,37 +1608,63 @@ class SkyTaskExecutor(
                 isReversible = false
             )
         }
-        val all = repository.getMemoriesSnapshot()
-        val match = all.firstOrNull { it.content.contains(target, ignoreCase = true) }
-            ?: run {
-                val tokens = target.lowercase().split(Regex("\\s+")).filter { it.length >= 3 }
-                all.firstOrNull { m -> tokens.isNotEmpty() && tokens.all { m.content.lowercase().contains(it) } }
-            }
-        return if (match != null) {
-            repository.deleteMemory(match.id)
-            val undoJson = JSONObject()
-                .put("content", match.content)
-                .put("category", match.category)
-                .toString()
-            TaskExecutionOutcome(
+        if (isGhostMode) {
+            return TaskExecutionOutcome(
                 toolName = "forget_memory",
-                title = "Forgot Memory",
-                spokenSummary = "Forgot: \"${match.content}\".",
-                executionPathUsed = "Room MemoryEntity Delete",
-                isReversible = true,
-                undoPayloadJson = undoJson
+                title = "Ghost Mode Active",
+                spokenSummary = "Ghost Mode is on — I didn't delete saved memories.",
+                executionPathUsed = "Ghost Mode Privacy Gate",
+                isReversible = false
             )
+        }
+        val all = repository.getMemoriesSnapshot().filter { it.isEnabled }
+        val exact = all.filter { it.content.contains(target, ignoreCase = true) }
+        val candidates = if (exact.isNotEmpty()) {
+            exact
         } else {
-            TaskExecutionOutcome(
+            val tokens = target.lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.length >= 2 }
+            if (tokens.isEmpty()) emptyList() else all.filter { m ->
+                val lower = m.content.lowercase(Locale.ROOT)
+                tokens.all { lower.contains(it) }
+            }
+        }
+        return when {
+            candidates.isEmpty() -> TaskExecutionOutcome(
                 toolName = "forget_memory",
                 title = "Memory Not Found",
                 spokenSummary = "I couldn't find a saved memory matching \"$target\".",
                 executionPathUsed = "Room MemoryEntity Lookup",
                 isReversible = false
             )
+            candidates.size > 1 -> TaskExecutionOutcome(
+                toolName = "forget_memory",
+                title = "Multiple Matches",
+                spokenSummary = "Found ${candidates.size} matching memories. Please be more specific or delete it in Memory.",
+                executionPathUsed = "Room MemoryEntity Lookup (ambiguous)",
+                isReversible = false
+            )
+            else -> {
+                val match = candidates.first()
+                repository.deleteMemory(match.id)
+                val undoJson = JSONObject()
+                    .put("content", match.content)
+                    .put("category", match.category)
+                    .put("source", match.source)
+                    .put("isEnabled", match.isEnabled)
+                    .toString()
+                TaskExecutionOutcome(
+                    toolName = "forget_memory",
+                    title = "Forgot Memory",
+                    spokenSummary = "Forgot: \"${match.content}\".",
+                    executionPathUsed = "Room MemoryEntity Delete",
+                    isReversible = true,
+                    undoPayloadJson = undoJson
+                )
+            }
         }
     }
 
+    // T20: Exclude DELETED=1 calendars and log errors.
     private fun findPrimaryCalendarId(): Long? {
         return try {
             val proj = arrayOf(
@@ -1151,9 +1672,10 @@ class SkyTaskExecutor(
                 CalendarContract.Calendars.IS_PRIMARY,
                 CalendarContract.Calendars.VISIBLE
             )
-            val sel = "${CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL} >= ?"
+            val sel = "${CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL} >= ? AND " +
+                "${CalendarContract.Calendars.DELETED} != 1"
             val args = arrayOf(CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR.toString())
-            context.contentResolver.query(
+            appContext.contentResolver.query(
                 CalendarContract.Calendars.CONTENT_URI,
                 proj,
                 sel,
@@ -1162,11 +1684,14 @@ class SkyTaskExecutor(
             )?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getLong(0) else null
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "Calendar lookup failed: ${t.javaClass.simpleName}")
             null
         }
     }
 
+    // T10: Require >=2 chars for substring match, detect duplicate exact names across distinct contacts,
+    // and avoid silently trusting weak Strategy 2 email/note hits.
     private fun resolveContactMatch(nameQuery: String): ContactLookupResult {
         if (!hasReadContactsPermission()) {
             return ContactLookupResult.MissingPermission
@@ -1177,42 +1702,49 @@ class SkyTaskExecutor(
             .trim()
         if (cleanedQuery.isBlank()) return ContactLookupResult.NotFound
 
-        val lowerQuery = cleanedQuery.lowercase(Locale.getDefault())
+        val lowerQuery = cleanedQuery.lowercase(Locale.ROOT)
         val compactQuery = lowerQuery.replace(Regex("[^\\p{L}\\p{N}]"), "")
         val queryTokens = lowerQuery.split(Regex("\\s+")).filter { it.isNotBlank() }
 
-        data class ScoredContact(val score: Int, val isPrimary: Int, val isMobile: Int, val name: String, val number: String)
+        data class ScoredContact(
+            val score: Int,
+            val isPrimary: Int,
+            val isMobile: Int,
+            val contactKey: String,
+            val name: String,
+            val number: String
+        )
 
         val candidates = mutableListOf<ScoredContact>()
 
         fun scoreName(displayName: String): Int {
-            val lowerName = displayName.trim().lowercase(Locale.getDefault())
+            val lowerName = displayName.trim().lowercase(Locale.ROOT)
             if (lowerName.isEmpty()) return 0
             val compactName = lowerName.replace(Regex("[^\\p{L}\\p{N}]"), "")
             val nameWords = lowerName.split(Regex("\\s+")).filter { it.isNotBlank() }
             return when {
                 lowerName == lowerQuery -> 100
-                compactQuery.isNotEmpty() && compactName == compactQuery -> 95
-                lowerName.startsWith(lowerQuery) -> 85
+                compactQuery.length >= 2 && compactName == compactQuery -> 95
+                lowerQuery.length >= 2 && lowerName.startsWith(lowerQuery) -> 85
                 nameWords.any { it == lowerQuery } -> 78
                 queryTokens.size > 1 && queryTokens.all { tok -> nameWords.any { it.startsWith(tok) || it == tok } } -> 72
-                lowerName.contains(lowerQuery) -> 60
-                compactQuery.length >= 2 && compactName.contains(compactQuery) -> 55
+                lowerQuery.length >= 2 && lowerName.contains(lowerQuery) -> 60
+                compactQuery.length >= 3 && compactName.contains(compactQuery) -> 55
                 queryTokens.size > 1 && queryTokens.all { tok -> lowerName.contains(tok) } -> 50
                 else -> 0
             }
         }
 
-        // Strategy 1: Query Phone.CONTENT_URI across all contacts with ranked case-insensitive matching.
         try {
             val proj = arrayOf(
+                ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
                 ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY,
                 ContactsContract.CommonDataKinds.Phone.NUMBER,
                 ContactsContract.CommonDataKinds.Phone.TYPE,
                 ContactsContract.CommonDataKinds.Phone.IS_PRIMARY,
                 ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY
             )
-            context.contentResolver.query(
+            appContext.contentResolver.query(
                 ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                 proj,
                 null,
@@ -1220,16 +1752,17 @@ class SkyTaskExecutor(
                 "${ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY} DESC, ${ContactsContract.CommonDataKinds.Phone.IS_PRIMARY} DESC"
             )?.use { cursor ->
                 while (cursor.moveToNext()) {
-                    val name = cursor.getString(0)?.trim() ?: continue
-                    val rawNum = cursor.getString(1)?.trim() ?: continue
+                    val cid = cursor.getString(0) ?: ""
+                    val name = cursor.getString(1)?.trim() ?: continue
+                    val rawNum = cursor.getString(2)?.trim() ?: continue
                     val normNum = normalizePhoneNumber(rawNum)
                     if (normNum.isEmpty()) continue
                     val score = scoreName(name)
                     if (score > 0) {
-                        val type = cursor.getInt(2)
-                        val isPrimary = cursor.getInt(3) + cursor.getInt(4) * 2
+                        val type = cursor.getInt(3)
+                        val isPrimary = cursor.getInt(4) + cursor.getInt(5) * 2
                         val isMobile = if (type == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE) 1 else 0
-                        candidates.add(ScoredContact(score, isPrimary, isMobile, name, normNum))
+                        candidates.add(ScoredContact(score, isPrimary, isMobile, cid.ifBlank { "$name:$normNum" }, name, normNum))
                     }
                 }
             }
@@ -1238,24 +1771,27 @@ class SkyTaskExecutor(
         } catch (_: Throwable) {
         }
 
-        // Strategy 2: Fallback to CONTENT_FILTER_URI (catches nicknames, phonetic names, email handles).
-        if (candidates.isEmpty()) {
+        if (candidates.isEmpty() && cleanedQuery.length >= 2) {
             try {
                 val filterUri = Uri.withAppendedPath(
                     ContactsContract.Contacts.CONTENT_FILTER_URI,
                     Uri.encode(cleanedQuery)
                 )
-                context.contentResolver.query(
+                appContext.contentResolver.query(
                     filterUri,
                     arrayOf(ContactsContract.Contacts._ID, ContactsContract.Contacts.DISPLAY_NAME_PRIMARY),
                     null,
                     null,
                     null
                 )?.use { cursor ->
-                    while (cursor.moveToNext()) {
+                    var checked = 0
+                    while (cursor.moveToNext() && checked < 10) {
+                        checked++
                         val contactId = cursor.getString(0) ?: continue
                         val displayName = cursor.getString(1)?.trim() ?: cleanedQuery
-                        context.contentResolver.query(
+                        val s = scoreName(displayName)
+                        if (s <= 0) continue // T10: Require actual display-name relevance for Tier 2 safety.
+                        appContext.contentResolver.query(
                             ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                             arrayOf(
                                 ContactsContract.CommonDataKinds.Phone.NUMBER,
@@ -1274,7 +1810,7 @@ class SkyTaskExecutor(
                                 val type = pc.getInt(1)
                                 val isPrimary = pc.getInt(2) + pc.getInt(3) * 2
                                 val isMobile = if (type == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE) 1 else 0
-                                candidates.add(ScoredContact(maxOf(scoreName(displayName), 45), isPrimary, isMobile, displayName, normNum))
+                                candidates.add(ScoredContact(s, isPrimary, isMobile, contactId, displayName, normNum))
                             }
                         }
                     }
@@ -1293,15 +1829,23 @@ class SkyTaskExecutor(
                 .thenByDescending { it.isMobile }
         )
         val best = ranked.first()
-        val distinctTopNames = ranked
+        val topContacts = ranked
             .filter { it.score == best.score }
-            .map { it.name }
-            .distinctBy { it.lowercase(Locale.getDefault()) }
+            .distinctBy { it.contactKey }
 
-        return if (best.score < 95 && distinctTopNames.size > 1) {
-            ContactLookupResult.Ambiguous(distinctTopNames.take(4))
+        return if (topContacts.size > 1) {
+            ContactLookupResult.Ambiguous(topContacts.map { "${it.name} (${it.number})" }.take(4))
         } else {
             ContactLookupResult.Found(best.name, best.number)
         }
+    }
+
+    companion object {
+        private const val TAG = "SkyTaskExecutor"
+        private val VALID_MEMORY_CATEGORIES = setOf("fact", "preference", "person", "routine", "general")
+        private val EMERGENCY_NUMBERS = setOf("911", "112", "999", "000", "100", "101", "102", "108")
+        private val LOCKSCREEN_BLOCKED_TOOLS = setOf(
+            "place_call", "send_sms", "remember_fact", "recall_memory", "forget_memory"
+        )
     }
 }

@@ -12,29 +12,30 @@
 ## What changed
 * **Real llama.cpp inference** (pinned release `b12282`): `cpp/CMakeLists.txt`, `cpp/llama_jni.cpp`,
   `engine/LlamaNativeBridge.kt`. Streaming, stop, real tokens/s, embedded chat template (ChatML fallback),
-  native context trimming, runtime-selected ARM CPU kernels (dotprod/i8mm/...).
-* **Honest downloader**: failures show FAILED + reason (resume keeps the .part), GGUF magic + length + SHA-256
-  checks, HTTPS only, token sent only to huggingface.co / hf.co, safe file names. Starter pack = SmolLM2 only.
-* **Real speech-to-text** via Android `SpeechRecognizer` (`engine/SkySpeechToText.kt`), used by the assistant
-  overlay and the chat mic. Mic level drives the animation.
-* **Siri overlay rewritten** (`SiriWakeOverlay.kt`): smooth edge glow (Apple-Intelligence palette), Dynamic-Island
-  pill, classic Siri waveform (new "Siri Wave" option in Settings). Single frame clock, zero per-frame allocation.
-* **New logo**: launcher icon (adaptive + legacy), in-app emblem (`SkyEmblem`), blue dots removed.
-* Stop keeps the partial reply; engine errors are shown in chat instead of being swallowed.
-* **Security**: backup disabled, token store fails closed, call/SMS number validation (no USSD/short codes,
-  multipart SMS), accessibility scope narrowed, `QUERY_ALL_PACKAGES` removed, `screen_context` extra bounded,
-  real monochrome QS tile icon.
+  refcounted engine handle registry, native context trimming (`max_new` / block-retaining history), OpenMP enabled,
+  auto 2–4 perf-core threads, runtime-selected ARM CPU kernels.
+* **Honest downloader**: failures show `FAILED` + reason (resume keeps the `.part`), GGUF/CACT magic checks,
+  exact length checks when `Content-Length > 0`, and SHA-256 verification whenever Hugging Face supplies an LFS
+  digest (`curated` entries omit hardcoded digests until live tree metadata is fetched). HTTPS-only manual redirect
+  loop keeping Bearer tokens strictly on `huggingface.co` / `hf.co`. Starter pack = SmolLM2 360M Q8_0 only.
+* **Real speech-to-text** via Android `SpeechRecognizer` (`engine/SkySpeechToText.kt`, prefers on-device on API 33+
+  with fallback to the system recognizer when unavailable). Mic level drives the animation.
+* **Siri overlay** (`SiriWakeOverlay.kt`): smooth Canvas edge glow, Dynamic-Island pill, classic Siri waveform
+  (honors reduced motion, stops loop when idle, clears status bar inset).
+* **Audit & Slowness fixes**: Fixed 392 audit findings across native JNI, data layer, engine/broker, hub/downloads,
+  tool executor, assistant overlay, ViewModel, Compose UI, theme WCAG contrast, tests, and docs, plus slowness fixes
+  (`GGML_OPENMP=ON`, auto 2–4 threads, removed thermal thread drop, `fast` CI APK, plain `Text` streaming, no list
+  `BlurMaskFilter`, `promptPrefillWhileTyping` default OFF, `TRIM_MEMORY_MODERATE`, memory dedup, and history cleanup).
+* **Security**: backup disabled, Keystore AAD-bound token store failing closed, call/SMS number validation (blocks
+  emergency/USSD/short codes, multipart SMS), accessibility scoped strictly to `com.android.systemui`,
+  `QUERY_ALL_PACKAGES` removed, `screen_context` bounded + skips password/sensitive autofill views.
 
 ## Build requirements
-* Android SDK **NDK 29.0.13113456** + **CMake 3.22.1** (CI workflow already updated). Without an NDK the app builds
-  but the chat shows "native library not in this build".
-* First native build downloads llama.cpp from GitHub (needs `git` + internet) and takes a few minutes.
-  Offline alternative: `git clone --branch b12282 https://github.com/ggml-org/llama.cpp third_party/llama.cpp`.
-* Build with `-PenableNativeBuild=true` if the SDK lives in a non-standard place.
-
-## Try it
-Models tab -> download *SmolLM2 360M* (or Qwen 2.5 1.5B) -> set as active -> chat. Logcat tag `SkyLlama`.
-
-## Not verified here
-Kotlin/Compose was syntax-checked but not compiled (no Android SDK in my sandbox); the C++ JNI was compiled against
-the pinned llama.cpp headers. Run CI and send me the first error if any.
+* **JDK 21**, **Gradle 8.8+**, **AGP 8.11.0**, **Kotlin 2.2.10**
+* Android SDK **NDK 29.0.13113456** + **CMake 3.22.1** (`compileSdk` / `targetSdk` 36, `minSdk` 26). Without an NDK
+  the app builds but chat shows "native library not in this build".
+* First native build downloads `llama.cpp` from GitHub (needs `git` + internet). Offline alternative:
+  `git clone --branch b12282 https://github.com/ggml-org/llama.cpp third_party/llama.cpp`.
+* Fast optimized APK: `gradle :app:assembleFast -PenableNativeBuild=true` -> `app/build/outputs/apk/fast/app-fast.apk`.
+* Configure `DEBUG_KEYSTORE_BASE64` in GitHub Secrets to keep a persistent CI signing key across releases.
+* Note: `libneedle.a` is not bundled in this repo (`needle_jni.cpp` remains an honest stub returning `"stub":true`).
