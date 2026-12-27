@@ -79,6 +79,7 @@ jobs:
       # PERF-S7: Build optimized fast APK (release-mode Compose, signed with debug key).
       - name: Build Fast APK
         run: |
+          set +e
           set -uo pipefail
           gradle :app:assembleFast -PenableNativeBuild=true --no-daemon --stacktrace 2>&1 | tee /tmp/build_fast.log
           RC=${PIPESTATUS[0]}
@@ -86,21 +87,19 @@ jobs:
             python3 - <<'PY'
           import pathlib
           lines = pathlib.Path("/tmp/build_fast.log").read_text(errors="replace").splitlines()
-          keys = ("e: ", "error:", "ERROR:", "FAILURE:", "What went wrong", "Caused by:", "FAILED", "Execution failed for task", "Unresolved reference", "cannot find", "CMake Error", "ld.lld:")
+          keys = ("e: ", "error:", "ERROR:", "FAILURE:", "BUILD FAILED", "What went wrong", "Caused by:", "FAILED", "Execution failed for task", "Unresolved reference", "cannot find", "CMake Error", "ld.lld:", "ninja:", "aapt2", "Script compilation error")
           out = []
           for i, l in enumerate(lines):
               if any(k in l for k in keys):
                   out.extend(lines[i:min(len(lines), i + 3)])
-          if not out:
-              out = lines[-80:]
-          text = "\n".join(dict.fromkeys(out))
-          # Also append last 30 lines to ensure final summary is visible.
-          tail = "\n".join(lines[-30:])
-          if tail not in text:
-              text = text + "\n--- TAIL ---\n" + tail
-          for idx, pos in enumerate(range(0, min(len(text), 24000), 3000)):
-              chunk = text[pos:pos + 3000].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-              print(f"::error title=BuildFast-{idx + 1}::{chunk}")
+          dedup = "\n".join(dict.fromkeys(out))
+          tail = "\n".join(lines[-50:])
+          def emit(title, body):
+              enc = body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error title={title}::{enc}")
+          emit("BuildFast-Tail", tail[-3000:])
+          for idx, pos in enumerate(range(0, min(len(dedup), 18000), 3000)):
+              emit(f"BuildFast-{idx + 1}", dedup[pos:pos + 3000])
           PY
           fi
           exit "$RC"
@@ -108,6 +107,7 @@ jobs:
       # B7: Run unit tests and lint alongside APK verification.
       - name: Run Unit Tests and Lint
         run: |
+          set +e
           set -uo pipefail
           gradle :app:testDebugUnitTest :app:lintDebug --no-daemon --stacktrace 2>&1 | tee /tmp/test_lint.log
           RC=${PIPESTATUS[0]}
@@ -115,20 +115,19 @@ jobs:
             python3 - <<'PY'
           import pathlib
           lines = pathlib.Path("/tmp/test_lint.log").read_text(errors="replace").splitlines()
-          keys = ("e: ", "error:", "ERROR:", "FAILURE:", "What went wrong", "Caused by:", "FAILED", "AssertionError", "Exception", "Execution failed for task")
+          keys = ("e: ", "error:", "ERROR:", "FAILURE:", "BUILD FAILED", "What went wrong", "Caused by:", "FAILED", "AssertionError", "Exception", "Execution failed for task", "Error:")
           out = []
           for i, l in enumerate(lines):
               if any(k in l for k in keys):
                   out.extend(lines[i:min(len(lines), i + 3)])
-          if not out:
-              out = lines[-80:]
-          text = "\n".join(dict.fromkeys(out))
-          tail = "\n".join(lines[-30:])
-          if tail not in text:
-              text = text + "\n--- TAIL ---\n" + tail
-          for idx, pos in enumerate(range(0, min(len(text), 24000), 3000)):
-              chunk = text[pos:pos + 3000].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-              print(f"::error title=TestLint-{idx + 1}::{chunk}")
+          dedup = "\n".join(dict.fromkeys(out))
+          tail = "\n".join(lines[-50:])
+          def emit(title, body):
+              enc = body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error title={title}::{enc}")
+          emit("TestLint-Tail", tail[-3000:])
+          for idx, pos in enumerate(range(0, min(len(dedup), 18000), 3000)):
+              emit(f"TestLint-{idx + 1}", dedup[pos:pos + 3000])
           PY
           fi
           exit "$RC"
