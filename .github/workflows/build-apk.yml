@@ -250,15 +250,34 @@ jobs:
       - name: Publish Direct APK Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          set -euo pipefail
-          RELEASE_APK="dist/Sky-arm64-v8a-fast.apk"
-          test -s "$RELEASE_APK"
-          if gh release view latest-debug >/dev/null 2>&1; then
-            gh release upload latest-debug "$RELEASE_APK" --clobber
-          else
-            gh release create latest-debug "$RELEASE_APK" \
-              --title "Sky Fast APK (Latest)" \
-              --notes "Direct arm64-v8a optimized test APK download (Android 8.0+ / API 26+). Download Sky-arm64-v8a-fast.apk directly without unzipping. Configure DEBUG_KEYSTORE_BASE64 in repo secrets for seamless in-place upgrades." \
-              --prerelease
+          set +e
+          set -uo pipefail
+          {
+            set -e
+            RELEASE_APK="dist/Sky-arm64-v8a-fast.apk"
+            TITLE="Sky Fast APK (Latest)"
+            NOTES="Direct arm64-v8a optimized test APK download (Android 8.0+ / API 26+). Download Sky-arm64-v8a-fast.apk directly without unzipping. Configure DEBUG_KEYSTORE_BASE64 in repo secrets for seamless in-place upgrades."
+            test -s "$RELEASE_APK"
+            if gh release view latest-debug -R "$GH_REPO" >/dev/null 2>&1; then
+              gh release upload latest-debug "$RELEASE_APK" -R "$GH_REPO" --clobber
+              gh release edit latest-debug -R "$GH_REPO" --title "$TITLE" --notes "$NOTES" --prerelease
+              gh release delete-asset latest-debug Sky-arm64-v8a-debug.apk -R "$GH_REPO" --yes || true
+            else
+              gh release create latest-debug "$RELEASE_APK" -R "$GH_REPO" \
+                --target "${{ github.sha }}" \
+                --title "$TITLE" \
+                --notes "$NOTES" \
+                --prerelease
+            fi
+          } 2>&1 | tee /tmp/publish.log
+          RC=${PIPESTATUS[0]}
+          if [ "$RC" -ne 0 ]; then
+            python3 - <<'PY'
+          import pathlib
+          t = pathlib.Path("/tmp/publish.log").read_text(errors="replace")[-3000:]
+          print("::error title=PublishRelease-Fail::" + t.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          PY
+            exit "$RC"
           fi
