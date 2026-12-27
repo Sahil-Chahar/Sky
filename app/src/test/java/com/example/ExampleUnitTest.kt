@@ -212,7 +212,11 @@ class ExampleUnitTest {
 
         queue.setVoiceSessionActive(false)
         val completedInTime = latch.await(3, TimeUnit.SECONDS)
-        assertTrue("Expected all 3 queued embedding jobs to complete after voice session ended", completedInTime)
+        assertTrue("Expected all 3 queued embedding jobs to persist after voice session ended", completedInTime)
+        val countDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (queue.completedJobsCount.get() < 3 && System.nanoTime() < countDeadline) {
+            Thread.sleep(5L)
+        }
         assertEquals(0, queue.startedJobsDuringActiveVoiceSession.get())
         assertEquals(3, queue.completedJobsCount.get())
         assertEquals(0, queue.pendingCount())
