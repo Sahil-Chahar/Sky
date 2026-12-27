@@ -147,7 +147,7 @@ jobs:
             "$BUILD_TOOLS/aapt2" dump badging "$APK" > /tmp/sky_badging.txt
             head -n 30 /tmp/sky_badging.txt || true
             NDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/29.0.13113456"
-            READELF="$(find "$NDK_ROOT/toolchains/llvm/prebuilt" -name llvm-readelf -type f -print -quit)"
+            READELF="$(find "$NDK_ROOT/toolchains/llvm/prebuilt" -name llvm-readelf \( -type f -o -type l \) -print -quit)"
             echo "READELF=$READELF"
             test -n "$READELF"
             python3 - "$APK" "$READELF" <<'PY'
