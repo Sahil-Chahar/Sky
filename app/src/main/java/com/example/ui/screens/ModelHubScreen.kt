@@ -154,6 +154,14 @@ fun ModelHubScreen(
         }
     }
 
+    // S14: Deduplicate repoId before LazyColumn keyed items (kept in composable scope).
+    val visibleRepos = remember(hubRepos, selectedTab) {
+        hubRepos.filter { repo ->
+            if (selectedTab == 1) repo.roleSlot != ModelRoleSlot.REPLY
+            else repo.roleSlot == ModelRoleSlot.REPLY
+        }.distinctBy { it.repoId }
+    }
+
     val safLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -821,14 +829,6 @@ fun ModelHubScreen(
                             }
                         }
                     }
-                }
-
-                // S14: Deduplicate repoId before LazyColumn keyed items.
-                val visibleRepos = remember(hubRepos, selectedTab) {
-                    hubRepos.filter { repo ->
-                        if (selectedTab == 1) repo.roleSlot != ModelRoleSlot.REPLY
-                        else repo.roleSlot == ModelRoleSlot.REPLY
-                    }.distinctBy { it.repoId }
                 }
 
                 if (visibleRepos.isEmpty() && !hubLoading) {

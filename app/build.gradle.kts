@@ -170,34 +170,28 @@ android {
 }
 
 if (hasNdkToolchain && hasRequiredNdk) {
-  val copyNdkOpenMp = tasks.register("copyNdkOpenMp") {
-    val outDir = layout.buildDirectory.dir("generated/ndkJniLibs/arm64-v8a")
-    outputs.dir(outDir)
-    doLast {
-      val prebuiltDir = file("$sdkRootPath/ndk/$requiredNdkVersion/toolchains/llvm/prebuilt")
-      val ompLib = if (prebuiltDir.isDirectory) {
-        prebuiltDir.walkTopDown()
-          .maxDepth(8)
-          .firstOrNull {
-            it.isFile &&
-              it.name == "libomp.so" &&
-              it.parentFile?.name == "aarch64" &&
-              it.parentFile?.parentFile?.name == "linux"
-          }
-      } else null
-      val targetDir = outDir.get().asFile
-      targetDir.mkdirs()
-      if (ompLib != null) {
-        val dest = file("$targetDir/libomp.so")
-        ompLib.copyTo(dest, overwrite = true)
-        logger.lifecycle("Sky: packaged NDK OpenMP runtime from ${ompLib.absolutePath}")
-      } else {
-        logger.warn("Sky: libomp.so not found under ${prebuiltDir.absolutePath}; GGML_OPENMP may fail to load if linked dynamically.")
+  val prebuiltDir = java.io.File("$sdkRootPath/ndk/$requiredNdkVersion/toolchains/llvm/prebuilt")
+  val ompLib = if (prebuiltDir.isDirectory) {
+    prebuiltDir.walkTopDown()
+      .maxDepth(8)
+      .firstOrNull {
+        it.isFile &&
+          it.name == "libomp.so" &&
+          it.parentFile?.name == "aarch64" &&
+          it.parentFile?.parentFile?.name == "linux"
       }
+  } else null
+  if (ompLib != null) {
+    logger.lifecycle("Sky: will package NDK OpenMP runtime from ${ompLib.absolutePath}")
+    val copyNdkOpenMp = tasks.register<Copy>("copyNdkOpenMp") {
+      from(ompLib)
+      into(layout.buildDirectory.dir("generated/ndkJniLibs/arm64-v8a"))
     }
-  }
-  tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
-    dependsOn(copyNdkOpenMp)
+    tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
+      dependsOn(copyNdkOpenMp)
+    }
+  } else {
+    logger.warn("Sky: libomp.so not found under ${prebuiltDir.absolutePath}; GGML_OPENMP may fail to load if linked dynamically.")
   }
 }
 
