@@ -3,15 +3,21 @@ package com.example.hub
 import android.net.Uri
 import android.util.Base64
 import com.example.data.local.ModelRoleSlot
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class HubModelFile(
@@ -51,18 +57,24 @@ sealed class HubApiResult<out T> {
 
 /**
  * Client for Hugging Face Hub REST API + OAuth 2.0 PKCE + Personal Access Token validation.
- * Only communicates with `huggingface.co`. Never logs tokens.
+ * Only communicates with `huggingface.co` over HTTPS with redirects disabled so Bearer tokens
+ * and OAuth credentials are never forwarded cross-origin (H16). Never logs tokens.
  */
 class HuggingFaceHubClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 ) {
 
     /**
-     * Curated one-tap Starter Pack (Needle 3 + Whistle) and ungated Reply GGUF models
-     * featuring SmolLM2 360M Instruct Q8_0 (~380 MB) as the primary recommended Reply model.
+     * Curated ungated Reply GGUF recommendations.
+     * Note (H13): `sha256` is null here because curated cards are static; live `fetchRepoFiles`
+     * attaches LFS SHA-256 digests when online, and ModelDownloadManager always verifies exact
+     * length (when known) plus binary GGUF/CACT magic headers.
      */
     val curatedStarterAndRecommended: List<HubRepoItem> = listOf(
         HubRepoItem(
@@ -135,9 +147,31 @@ class HuggingFaceHubClient(
         )
     )
 
-    /**
-     * Generates an RFC 7636 OAuth 2.0 PKCE authorization request for Hugging Face.
-     */
+    private fun readBodyLimited(body: ResponseBody?, maxBytes: Int = MAX_JSON_BYTES): String {
+        if (body == null) return ""
+        body.byteStream().use { stream ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val read = stream.read(buf)
+                if (read == -1) break
+                total += read
+                if (total > maxBytes) {
+                    throw IllegalStateException("Response exceeded ${maxBytes / 1024} KB limit")
+                }
+                out.write(buf, 0, read)
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
+    }
+
+    private fun safeBearerHeader(token: String?): String? {
+        val t = token?.trim() ?: return null
+        if (t.isEmpty() || t.any { it.code < 0x21 || it.code > 0x7E }) return null
+        return "Bearer $t"
+    }
+
     fun buildOAuthPkceRequest(
         clientId: String,
         redirectUri: String = REDIRECT_URI
@@ -204,30 +238,36 @@ class HuggingFaceHubClient(
                 .build()
 
             httpClient.newCall(req).execute().use { resp ->
-                val bodyStr = resp.body?.string() ?: ""
+                val bodyStr = readBodyLimited(resp.body)
                 if (!resp.isSuccessful) {
                     return@withContext Result.failure(
                         IllegalStateException("OAuth token exchange failed (HTTP ${resp.code})")
                     )
                 }
                 val json = JSONObject(bodyStr)
-                val accessToken = json.optString("access_token", "")
+                val accessToken = json.optStringOrNull("access_token") ?: ""
                 if (accessToken.isBlank()) {
                     Result.failure(IllegalStateException("Missing access_token in OAuth response"))
                 } else {
                     Result.success(accessToken)
                 }
             }
-        } catch (e: Throwable) {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
     suspend fun verifyTokenWhoAmI(token: String): Result<String> = withContext(Dispatchers.IO) {
+        val header = safeBearerHeader(token)
+            ?: return@withContext Result.failure(
+                IllegalArgumentException("Token contains invalid or blank characters.")
+            )
         try {
             val req = Request.Builder()
                 .url("https://huggingface.co/api/whoami-v2")
-                .header("Authorization", "Bearer ${token.trim()}")
+                .header("Authorization", header)
                 .get()
                 .build()
             httpClient.newCall(req).execute().use { resp ->
@@ -236,11 +276,13 @@ class HuggingFaceHubClient(
                         IllegalStateException("Invalid token (HTTP ${resp.code})")
                     )
                 }
-                val json = JSONObject(resp.body?.string() ?: "{}")
-                val name = json.optString("name", "hf_user")
+                val json = JSONObject(readBodyLimited(resp.body).ifBlank { "{}" })
+                val name = json.optStringOrNull("name") ?: "hf_user"
                 Result.success(name)
             }
-        } catch (e: Throwable) {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
             Result.failure(e)
         }
     }
@@ -250,57 +292,49 @@ class HuggingFaceHubClient(
         isTaskSpeechTab: Boolean,
         bearerToken: String? = null
     ): HubApiResult<List<HubRepoItem>> = withContext(Dispatchers.IO) {
+        val cleanQuery = query.trim()
         try {
-            val urlBuilder = Uri.parse("https://huggingface.co/api/models")
-                .buildUpon()
-                .appendQueryParameter("sort", "downloads")
-                .appendQueryParameter("direction", "-1")
-                .appendQueryParameter("limit", "25")
+            val urlBuilder = HttpUrl.Builder()
+                .scheme("https")
+                .host("huggingface.co")
+                .addPathSegments("api/models")
+                .addQueryParameter("sort", "downloads")
+                .addQueryParameter("direction", "-1")
+                .addQueryParameter("limit", "25")
 
             if (isTaskSpeechTab) {
-                if (query.isBlank()) {
-                    urlBuilder.appendQueryParameter("search", "Cactus-Compute")
-                } else {
-                    urlBuilder.appendQueryParameter("search", query.trim())
-                }
+                urlBuilder.addQueryParameter(
+                    "search",
+                    cleanQuery.ifBlank { "Cactus-Compute" }
+                )
             } else {
-                urlBuilder.appendQueryParameter("filter", "gguf")
-                if (query.isNotBlank()) {
-                    urlBuilder.appendQueryParameter("search", query.trim())
+                urlBuilder.addQueryParameter("filter", "gguf")
+                if (cleanQuery.isNotBlank()) {
+                    urlBuilder.addQueryParameter("search", cleanQuery)
                 }
             }
 
-            val reqBuilder = Request.Builder().url(urlBuilder.build().toString()).get()
-            if (!bearerToken.isNullOrBlank()) {
-                reqBuilder.header("Authorization", "Bearer ${bearerToken.trim()}")
-            }
+            val reqBuilder = Request.Builder().url(urlBuilder.build()).get()
+            safeBearerHeader(bearerToken)?.let { reqBuilder.header("Authorization", it) }
 
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                // H10: Search endpoint 401/403 is an auth error, not a gated repository.
                 if (resp.code == 401 || resp.code == 403) {
-                    return@withContext HubApiResult.GatedRepoError(
-                        repoId = query,
-                        licenseUrl = "https://huggingface.co/$query"
+                    return@withContext HubApiResult.NetworkError(
+                        "Hugging Face rejected authorization (HTTP ${resp.code}). Check your token in Auth settings."
                     )
                 }
                 if (!resp.isSuccessful) {
                     return@withContext HubApiResult.NetworkError("Hub API returned HTTP ${resp.code}")
                 }
-                val body = resp.body?.string() ?: "[]"
+                val body = readBodyLimited(resp.body).ifBlank { "[]" }
                 HubApiResult.Success(parseModelsJsonArray(body, isTaskSpeechTab))
             }
-        } catch (e: Throwable) {
-            // Return filtered curated list when offline
-            val filtered = curatedStarterAndRecommended.filter { item ->
-                val tabMatch = if (isTaskSpeechTab) {
-                    item.roleSlot == ModelRoleSlot.TASK || item.roleSlot == ModelRoleSlot.SPEECH
-                } else {
-                    item.roleSlot == ModelRoleSlot.REPLY
-                }
-                tabMatch && (query.isBlank() ||
-                    item.repoId.contains(query, ignoreCase = true) ||
-                    item.displayName.contains(query, ignoreCase = true))
-            }
-            HubApiResult.Success(filtered)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            // H11: Do not disguise API/JSON failures as an empty Success result.
+            HubApiResult.NetworkError(e.message ?: "Unable to search Hugging Face Hub.")
         }
     }
 
@@ -308,38 +342,56 @@ class HuggingFaceHubClient(
         repoId: String,
         bearerToken: String? = null
     ): HubApiResult<List<HubModelFile>> = withContext(Dispatchers.IO) {
-        val cleanRepo = repoId.trim()
-            .removePrefix("https://huggingface.co/")
-            .removeSuffix("/")
+        val cleanRepo = parseOwnerRepo(repoId)
+            ?: return@withContext HubApiResult.NetworkError(
+                "Invalid Hugging Face repository ID. Expected format: owner/repo"
+            )
+        val (owner, repo) = cleanRepo.split("/", limit = 2)
         try {
-            val url = "https://huggingface.co/api/models/$cleanRepo/tree/main?recursive=true"
-            val reqBuilder = Request.Builder().url(url).get()
-            if (!bearerToken.isNullOrBlank()) {
-                reqBuilder.header("Authorization", "Bearer ${bearerToken.trim()}")
-            }
+            val apiUrl = HttpUrl.Builder()
+                .scheme("https")
+                .host("huggingface.co")
+                .addPathSegments("api/models")
+                .addPathSegment(owner)
+                .addPathSegment(repo)
+                .addPathSegments("tree/main")
+                .addQueryParameter("recursive", "true")
+                .build()
+            val licenseUrl = HttpUrl.Builder()
+                .scheme("https")
+                .host("huggingface.co")
+                .addPathSegment(owner)
+                .addPathSegment(repo)
+                .build()
+                .toString()
+
+            val reqBuilder = Request.Builder().url(apiUrl).get()
+            safeBearerHeader(bearerToken)?.let { reqBuilder.header("Authorization", it) }
+
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (resp.code == 401 || resp.code == 403) {
+                if (resp.code == 401) {
+                    return@withContext HubApiResult.NetworkError(
+                        "Authentication required (HTTP 401) for $cleanRepo. Sign in or check your Hugging Face token."
+                    )
+                }
+                if (resp.code == 403) {
                     return@withContext HubApiResult.GatedRepoError(
                         repoId = cleanRepo,
-                        licenseUrl = "https://huggingface.co/$cleanRepo"
+                        licenseUrl = licenseUrl
                     )
                 }
                 if (!resp.isSuccessful) {
                     return@withContext HubApiResult.NetworkError("HTTP ${resp.code} loading $cleanRepo")
                 }
-                val body = resp.body?.string() ?: "[]"
+                val body = readBodyLimited(resp.body).ifBlank { "[]" }
                 val files = parseRepoTreeJson(cleanRepo, body)
                 HubApiResult.Success(files)
             }
-        } catch (e: Throwable) {
-            val curated = curatedStarterAndRecommended.find {
-                it.repoId.equals(cleanRepo, ignoreCase = true)
-            }?.recommendedFile
-            if (curated != null) {
-                HubApiResult.Success(listOf(curated))
-            } else {
-                HubApiResult.NetworkError(e.message ?: "Failed to load repository files")
-            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            // H17: Surface actual error instead of silently returning stale sha256=null curated entry.
+            HubApiResult.NetworkError(e.message ?: "Failed to load repository files for $cleanRepo")
         }
     }
 
@@ -348,17 +400,23 @@ class HuggingFaceHubClient(
         val out = mutableListOf<HubRepoItem>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            val id = obj.optString("id", obj.optString("modelId", ""))
-            if (id.isBlank()) continue
-            val downloads = obj.optInt("downloads", 0)
-            val likes = obj.optInt("likes", 0)
+            val id = obj.optStringOrNull("id") ?: obj.optStringOrNull("modelId") ?: continue
+            if (parseOwnerRepo(id) == null) continue
+            val downloads = obj.optLong("downloads", 0L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            val likes = obj.optLong("likes", 0L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
             val gatedVal = obj.opt("gated")
-            val isGated = gatedVal == true || (gatedVal is String && gatedVal != "false")
+            val isGated = gatedVal == true ||
+                (gatedVal is String && !gatedVal.equals("false", ignoreCase = true) && gatedVal.isNotBlank())
             val author = id.substringBefore("/", "community")
             val shortName = id.substringAfter("/", id)
+            // H27: Only classify as TASK/SPEECH when repo name/author indicates Cactus models.
+            val looksCactus = id.contains("cactus", ignoreCase = true) ||
+                id.contains("needle", ignoreCase = true) ||
+                id.contains("whistle", ignoreCase = true)
             val slot = when {
-                id.contains("whistle", ignoreCase = true) -> ModelRoleSlot.SPEECH
-                isTaskSpeechTab || id.contains("needle", ignoreCase = true) -> ModelRoleSlot.TASK
+                id.contains("whistle", ignoreCase = true) && (isTaskSpeechTab || looksCactus) -> ModelRoleSlot.SPEECH
+                looksCactus && id.contains("needle", ignoreCase = true) -> ModelRoleSlot.TASK
+                isTaskSpeechTab && looksCactus -> ModelRoleSlot.TASK
                 else -> ModelRoleSlot.REPLY
             }
             out.add(
@@ -378,28 +436,52 @@ class HuggingFaceHubClient(
                 )
             )
         }
-        return out
+        return out.distinctBy { it.repoId }
     }
 
     fun parseRepoTreeJson(repoId: String, jsonStr: String): List<HubModelFile> {
+        val cleanRepo = parseOwnerRepo(repoId) ?: return emptyList()
+        val (owner, repo) = cleanRepo.split("/", limit = 2)
         val arr = JSONArray(jsonStr)
         val out = mutableListOf<HubModelFile>()
         val splitRegex = Regex(""".*-(\d{5})-of-(\d{5})\.gguf$""", RegexOption.IGNORE_CASE)
 
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            val path = obj.optString("path", "")
+            // H28: Skip directories whose names happen to end in .gguf/.cact.
+            if (obj.optStringOrNull("type")?.let { !it.equals("file", ignoreCase = true) } == true) {
+                continue
+            }
+            val path = obj.optStringOrNull("path") ?: continue
             if (!path.endsWith(".gguf", ignoreCase = true) &&
                 !path.endsWith(".cact", ignoreCase = true)
             ) {
                 continue
             }
+            val segments = path.split("/")
+            if (segments.any { it.isBlank() || it == "." || it == ".." || it.contains('\\') }) {
+                continue
+            }
+
             val lfs = obj.optJSONObject("lfs")
-            val size = lfs?.optLong("size", 0L) ?: obj.optLong("size", 0L)
-            val sha256 = lfs?.optString("oid", null)
+            val size = (lfs?.optLong("size", 0L) ?: obj.optLong("size", 0L)).coerceAtLeast(0L)
+            // H9: Reject literal "null" and non-SHA-256 strings.
+            val sha256 = lfs?.optStringOrNull("oid")
+                ?.lowercase(Locale.ROOT)
+                ?.takeIf { SHA256_RE.matches(it) }
             val match = splitRegex.matchEntire(path)
             val splitIdx = match?.groupValues?.getOrNull(1)?.toIntOrNull()
             val splitTot = match?.groupValues?.getOrNull(2)?.toIntOrNull()
+
+            // H12: Properly encode each path segment via HttpUrl.
+            val urlBuilder = HttpUrl.Builder()
+                .scheme("https")
+                .host("huggingface.co")
+                .addPathSegment(owner)
+                .addPathSegment(repo)
+                .addPathSegment("resolve")
+                .addPathSegment("main")
+            for (seg in segments) urlBuilder.addPathSegment(seg)
 
             out.add(
                 HubModelFile(
@@ -407,18 +489,23 @@ class HuggingFaceHubClient(
                     sizeBytes = size,
                     sha256 = sha256,
                     quantization = ModelMetadataInspector.inferQuantizationFromName(path),
-                    downloadUrl = "https://huggingface.co/$repoId/resolve/main/$path",
+                    downloadUrl = urlBuilder.build().toString(),
                     splitIndex = splitIdx,
                     splitTotal = splitTot
                 )
             )
         }
-        val mainFiles = out.filterNot {
+
+        // H19: Prefer standalone non-split files; exclude mmproj/imatrix helpers.
+        val noHelpers = out.filterNot {
             it.fileName.contains("mmproj", ignoreCase = true) ||
                 it.fileName.contains("imatrix", ignoreCase = true)
         }.ifEmpty { out }
+        val mainFiles = noHelpers.filterNot {
+            it.splitTotal != null && it.splitTotal > 1
+        }.ifEmpty { emptyList() }
 
-        fun quantRank(q: String): Int = when (q.uppercase()) {
+        fun quantRank(q: String): Int = when (q.uppercase(Locale.ROOT)) {
             "Q4_K_M" -> 0
             "Q4_K_S" -> 1
             "IQ4_XS" -> 2
@@ -435,7 +522,49 @@ class HuggingFaceHubClient(
         return mainFiles.sortedWith(compareBy({ quantRank(it.quantization) }, { it.sizeBytes }))
     }
 
+    private fun JSONObject.optStringOrNull(key: String): String? {
+        if (!has(key) || isNull(key)) return null
+        val v = optString(key, "").trim()
+        return v.takeIf { it.isNotEmpty() }
+    }
+
     companion object {
         const val REDIRECT_URI = "com.sky.assistant://oauth-callback"
+        private const val MAX_JSON_BYTES = 4 * 1024 * 1024
+        private val SHA256_RE = Regex("^[0-9a-f]{64}$")
+        private val REPO_SEGMENT_RE = Regex("^[A-Za-z0-9._-]+$")
+
+        /**
+         * H1 + H26: Strictly validates and normalizes a Hugging Face repo ID or URL into
+         * `"owner/repo"`, rejecting path traversal, queries, fragments, and invalid hosts.
+         */
+        fun parseOwnerRepo(input: String): String? {
+            val trimmed = input.trim()
+            if (trimmed.isEmpty()) return null
+
+            val pathPart = if (trimmed.contains("://")) {
+                val parsed = trimmed.toHttpUrlOrNull() ?: return null
+                val host = parsed.host.lowercase(Locale.ROOT)
+                if (host != "huggingface.co" && host != "www.huggingface.co" && host != "hf.co") {
+                    return null
+                }
+                parsed.encodedPath.trimStart('/')
+            } else {
+                val stripped = trimmed
+                    .removePrefix("www.huggingface.co/")
+                    .removePrefix("huggingface.co/")
+                    .removePrefix("hf.co/")
+                if (stripped.contains('?') || stripped.contains('#')) return null
+                stripped.trimStart('/')
+            }
+
+            val segments = pathPart.split('/').filter { it.isNotEmpty() }
+            if (segments.size < 2) return null
+            val owner = segments[0]
+            val repo = segments[1].removeSuffix(".git")
+            if (owner == "." || owner == ".." || repo == "." || repo == "..") return null
+            if (!REPO_SEGMENT_RE.matches(owner) || !REPO_SEGMENT_RE.matches(repo)) return null
+            return "$owner/$repo"
+        }
     }
 }

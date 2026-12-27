@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -38,9 +40,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,11 +57,15 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.MemoryEntity
 import com.example.ui.components.NeuSurface
 import com.example.ui.theme.SkyTheme
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val MemoryCategories = listOf(
+private const val MAX_MEMORY_CHARS = 240
+private const val PROMPT_MEMORY_LIMIT = 40
+
+private val BaseMemoryCategories = listOf(
     "all" to "All",
     "fact" to "Facts",
     "preference" to "Preferences",
@@ -81,28 +89,72 @@ fun MemoryScreen(
     modifier: Modifier = Modifier
 ) {
     val spec = SkyTheme.spec
-    var newMemoryText by remember { mutableStateOf("") }
-    var newMemoryCategory by remember { mutableStateOf("fact") }
-    var searchQuery by remember { mutableStateOf("") }
-    var selectedCategory by remember { mutableStateOf("all") }
+    // S30: Persist drafts, filters, and editing state across rotation.
+    var newMemoryText by rememberSaveable { mutableStateOf("") }
+    var newMemoryCategory by rememberSaveable { mutableStateOf("fact") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedCategory by rememberSaveable { mutableStateOf("all") }
     var confirmClearAll by remember { mutableStateOf(false) }
+    var pendingDeleteId by rememberSaveable { mutableStateOf<Long?>(null) }
 
-    var editingId by remember { mutableStateOf<Long?>(null) }
-    var editingText by remember { mutableStateOf("") }
-    var editingCategory by remember { mutableStateOf("fact") }
+    var editingId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var editingText by rememberSaveable { mutableStateOf("") }
+    var editingCategory by rememberSaveable { mutableStateOf("fact") }
+
+    // S31: Allocate date formatter once per locale rather than per row per recomposition.
+    val dateFormatter = remember { SimpleDateFormat("MMM d, yyyy", Locale.getDefault()) }
+
+    // S25: Auto-reset confirmClearAll after 5 seconds.
+    LaunchedEffect(confirmClearAll) {
+        if (confirmClearAll) {
+            delay(5000L)
+            confirmClearAll = false
+        }
+    }
+
+    // S26: Clear edit state if the edited memory was deleted or cleared externally.
+    LaunchedEffect(memories) {
+        val id = editingId
+        if (id != null && memories.none { it.id == id }) {
+            editingId = null
+            editingText = ""
+        }
+    }
+
+    // S29: Include any custom categories present in stored memories.
+    val filterCategories = remember(memories) {
+        val known = BaseMemoryCategories.map { it.first.lowercase(Locale.ROOT) }.toSet()
+        val extras = memories
+            .map { it.category.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotEmpty() && it !in known }
+            .distinct()
+            .sorted()
+            .map { id -> id to id.replaceFirstChar { it.uppercase(Locale.ROOT) } }
+        BaseMemoryCategories + extras
+    }
 
     val filteredMemories = remember(memories, searchQuery, selectedCategory) {
-        val q = searchQuery.trim().lowercase()
+        val q = searchQuery.trim().lowercase(Locale.ROOT)
         memories.filter { m ->
             val catOk = selectedCategory == "all" || m.category.equals(selectedCategory, ignoreCase = true)
-            val queryOk = q.isEmpty() || m.content.lowercase().contains(q) || m.category.lowercase().contains(q)
+            val queryOk = q.isEmpty() ||
+                m.content.lowercase(Locale.ROOT).contains(q) ||
+                m.category.lowercase(Locale.ROOT).contains(q)
             catOk && queryOk
         }
     }
 
     val activeCount = remember(memories) { memories.count { it.isEnabled } }
 
-    BackHandler { onNavigateBackToChat() }
+    // S26: Back exits edit mode first before leaving MemoryScreen.
+    BackHandler {
+        if (editingId != null) {
+            editingId = null
+            editingText = ""
+        } else {
+            onNavigateBackToChat()
+        }
+    }
 
     Column(
         modifier = modifier
@@ -110,8 +162,8 @@ fun MemoryScreen(
             .background(spec.bg)
             .windowInsetsPadding(WindowInsets.statusBars)
             .windowInsetsPadding(WindowInsets.navigationBars)
+            .imePadding() // VA2
     ) {
-        // Top Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -168,7 +220,6 @@ fun MemoryScreen(
             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Summary Card
             item(key = "memory_summary") {
                 NeuSurface(
                     depth = 1,
@@ -190,17 +241,23 @@ fun MemoryScreen(
                             modifier = Modifier.size(26.dp)
                         )
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (memoryEnabled) {
-                                    "On-Device Memory Active ($activeCount enabled)"
+                            // S27: Clearly note the 40-memory prompt injection limit.
+                            val summaryTitle = if (memoryEnabled) {
+                                if (activeCount > PROMPT_MEMORY_LIMIT) {
+                                    "On-Device Memory Active ($activeCount enabled · top $PROMPT_MEMORY_LIMIT used in chat)"
                                 } else {
-                                    "Memory Paused (Not used in chat)"
-                                },
+                                    "On-Device Memory Active ($activeCount enabled)"
+                                }
+                            } else {
+                                "Memory Paused (Not used in chat)"
+                            }
+                            Text(
+                                text = summaryTitle,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = spec.primaryText
                             )
                             Text(
-                                text = "Stored privately in local Room DB. Say \"Remember that...\" or add facts below. Ghost Chat never saves memories.",
+                                text = "Stored privately in local Room DB (max $MAX_MEMORY_CHARS chars each). Ghost Chat never saves memories.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = spec.mutedText
                             )
@@ -209,7 +266,6 @@ fun MemoryScreen(
                 }
             }
 
-            // Add Memory Card
             item(key = "memory_add_card") {
                 NeuSurface(
                     depth = 2,
@@ -221,11 +277,22 @@ fun MemoryScreen(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text(
-                            text = "Add a Memory",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = spec.accentText
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Add a Memory",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = spec.accentText
+                            )
+                            Text(
+                                text = "${newMemoryText.length}/$MAX_MEMORY_CHARS",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (newMemoryText.length >= MAX_MEMORY_CHARS) spec.warningText else spec.mutedText
+                            )
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -240,7 +307,9 @@ fun MemoryScreen(
                             ) {
                                 BasicTextField(
                                     value = newMemoryText,
-                                    onValueChange = { newMemoryText = it },
+                                    onValueChange = { next ->
+                                        if (next.length <= MAX_MEMORY_CHARS) newMemoryText = next
+                                    },
                                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = spec.primaryText),
                                     cursorBrush = SolidColor(spec.accent),
                                     maxLines = 3,
@@ -266,12 +335,14 @@ fun MemoryScreen(
                             NeuSurface(
                                 depth = 1,
                                 accentFill = true,
+                                enabled = newMemoryText.isNotBlank(),
                                 shape = CircleShape,
                                 cornerRadiusDp = 24.dp,
                                 contentAlignment = Alignment.Center,
                                 onClick = {
-                                    if (newMemoryText.isNotBlank()) {
-                                        onAddMemory(newMemoryText.trim(), newMemoryCategory)
+                                    val clean = newMemoryText.trim()
+                                    if (clean.isNotEmpty()) {
+                                        onAddMemory(clean, newMemoryCategory)
                                         newMemoryText = ""
                                     }
                                 },
@@ -293,8 +364,8 @@ fun MemoryScreen(
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            MemoryCategories.filter { it.first != "all" }.forEach { (id, label) ->
-                                val selected = newMemoryCategory == id
+                            BaseMemoryCategories.filter { it.first != "all" }.forEach { (id, label) ->
+                                val selected = newMemoryCategory.equals(id, ignoreCase = true)
                                 NeuSurface(
                                     depth = if (selected) -1 else 1,
                                     pressed = selected,
@@ -317,7 +388,6 @@ fun MemoryScreen(
                 }
             }
 
-            // Search + Category Filter Row
             item(key = "memory_filters") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     NeuSurface(
@@ -329,7 +399,7 @@ fun MemoryScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                .padding(start = 14.dp, end = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -347,6 +417,7 @@ fun MemoryScreen(
                                 cursorBrush = SolidColor(spec.accent),
                                 modifier = Modifier
                                     .weight(1f)
+                                    .padding(vertical = 12.dp)
                                     .testTag("memory_search_input"),
                                 decorationBox = { inner ->
                                     if (searchQuery.isEmpty()) {
@@ -361,14 +432,19 @@ fun MemoryScreen(
                                 }
                             )
                             if (searchQuery.isNotEmpty()) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Clear search",
-                                    tint = spec.mutedText,
+                                Box(
                                     modifier = Modifier
-                                        .size(18.dp)
-                                        .clickable { searchQuery = "" }
-                                )
+                                        .size(48.dp)
+                                        .clickable { searchQuery = "" },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Clear search",
+                                        tint = spec.mutedText,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -379,8 +455,8 @@ fun MemoryScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        MemoryCategories.forEach { (id, label) ->
-                            val selected = selectedCategory == id
+                        filterCategories.forEach { (id, label) ->
+                            val selected = selectedCategory.equals(id, ignoreCase = true)
                             val count = if (id == "all") {
                                 memories.size
                             } else {
@@ -423,6 +499,7 @@ fun MemoryScreen(
             } else {
                 items(filteredMemories, key = { it.id }) { item ->
                     val isEditing = editingId == item.id
+                    val confirmingDelete = pendingDeleteId == item.id
                     NeuSurface(
                         depth = 1,
                         useCachedShadowForList = true,
@@ -446,22 +523,42 @@ fun MemoryScreen(
                                 ) {
                                     BasicTextField(
                                         value = editingText,
-                                        onValueChange = { editingText = it },
+                                        onValueChange = { next ->
+                                            if (next.length <= MAX_MEMORY_CHARS) editingText = next
+                                        },
+                                        maxLines = 4, // S31
                                         textStyle = MaterialTheme.typography.bodyLarge.copy(color = spec.primaryText),
                                         cursorBrush = SolidColor(spec.accent),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(12.dp)
+                                            .padding(12.dp),
+                                        decorationBox = { inner ->
+                                            if (editingText.isEmpty()) {
+                                                Text(
+                                                    text = "Memory cannot be empty…",
+                                                    style = MaterialTheme.typography.bodyLarge,
+                                                    color = spec.mutedText
+                                                )
+                                            }
+                                            inner()
+                                        }
                                     )
                                 }
+                                Text(
+                                    text = "${editingText.length}/$MAX_MEMORY_CHARS",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (editingText.length >= MAX_MEMORY_CHARS) spec.warningText else spec.mutedText,
+                                    modifier = Modifier.align(Alignment.End)
+                                )
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    MemoryCategories.filter { it.first != "all" }.forEach { (id, label) ->
-                                        val selected = editingCategory == id
+                                    BaseMemoryCategories.filter { it.first != "all" }.forEach { (id, label) ->
+                                        // S29: Case-insensitive category chip match.
+                                        val selected = editingCategory.equals(id, ignoreCase = true)
                                         NeuSurface(
                                             depth = if (selected) -1 else 1,
                                             useCachedShadowForList = true,
@@ -501,14 +598,16 @@ fun MemoryScreen(
                                     NeuSurface(
                                         depth = 1,
                                         accentFill = true,
+                                        enabled = editingText.isNotBlank(), // S26
                                         shape = CircleShape,
                                         cornerRadiusDp = 18.dp,
                                         contentAlignment = Alignment.Center,
                                         onClick = {
-                                            if (editingText.isNotBlank()) {
-                                                onUpdateMemory(item.id, editingText.trim(), editingCategory)
+                                            val clean = editingText.trim()
+                                            if (clean.isNotEmpty()) {
+                                                onUpdateMemory(item.id, clean, editingCategory)
+                                                editingId = null
                                             }
-                                            editingId = null
                                         },
                                         modifier = Modifier.weight(1f)
                                     ) {
@@ -537,8 +636,14 @@ fun MemoryScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    val catTitle = item.category.replaceFirstChar { it.uppercase(Locale.ROOT) }
+                                    val dateText = try {
+                                        dateFormatter.format(Date(item.updatedAt))
+                                    } catch (_: Throwable) {
+                                        ""
+                                    }
                                     Text(
-                                        text = "${item.category.replaceFirstChar { it.uppercase() }} · ${formatMemoryDate(item.updatedAt)}",
+                                        text = "$catTitle · $dateText",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = if (item.isEnabled) spec.accentText else spec.mutedText,
                                         fontWeight = FontWeight.SemiBold,
@@ -570,34 +675,56 @@ fun MemoryScreen(
                                     color = if (item.isEnabled) spec.primaryText else spec.mutedText
                                 )
 
+                                if (confirmingDelete) {
+                                    Text(
+                                        text = "Tap trash again to permanently delete this memory.",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = spec.errorText
+                                    )
+                                }
+
+                                // S28: 48dp touch targets + tap-again delete confirmation.
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.End,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clickable {
+                                                pendingDeleteId = null
+                                                editingId = item.id
+                                                editingText = item.content
+                                                editingCategory = item.category.lowercase(Locale.ROOT)
+                                            },
+                                        contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.Edit,
                                             contentDescription = "Edit memory",
                                             tint = spec.accentText,
-                                            modifier = Modifier
-                                                .size(20.dp)
-                                                .clickable {
-                                                    editingId = item.id
-                                                    editingText = item.content
-                                                    editingCategory = item.category
-                                                }
+                                            modifier = Modifier.size(20.dp)
                                         )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clickable {
+                                                if (confirmingDelete) {
+                                                    pendingDeleteId = null
+                                                    onDeleteMemory(item.id)
+                                                } else {
+                                                    pendingDeleteId = item.id
+                                                }
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
                                         Icon(
                                             imageVector = Icons.Rounded.DeleteOutline,
-                                            contentDescription = "Delete memory",
+                                            contentDescription = if (confirmingDelete) "Confirm delete memory" else "Delete memory",
                                             tint = spec.errorText,
-                                            modifier = Modifier
-                                                .size(20.dp)
-                                                .clickable { onDeleteMemory(item.id) }
+                                            modifier = Modifier.size(20.dp)
                                         )
                                     }
                                 }
@@ -610,57 +737,84 @@ fun MemoryScreen(
             if (memories.isNotEmpty()) {
                 item(key = "memory_clear_all") {
                     Spacer(modifier = Modifier.height(4.dp))
-                    NeuSurface(
-                        depth = 1,
-                        shape = CircleShape,
-                        cornerRadiusDp = 22.dp,
-                        contentAlignment = Alignment.Center,
-                        onClick = {
-                            if (confirmClearAll) {
-                                onClearAllMemories()
-                                confirmClearAll = false
-                            } else {
-                                confirmClearAll = true
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("memory_clear_all_button")
-                    ) {
+                    // S25: Provide explicit Cancel button and auto-timeout when Clear All is armed.
+                    if (confirmClearAll) {
                         Row(
-                            modifier = Modifier.padding(vertical = 12.dp, horizontal = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteForever,
-                                contentDescription = null,
-                                tint = spec.errorText,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = if (confirmClearAll) {
-                                    "Tap Again to Clear All Memories"
-                                } else {
-                                    "Clear All Memories"
+                            NeuSurface(
+                                depth = 1,
+                                shape = CircleShape,
+                                cornerRadiusDp = 22.dp,
+                                contentAlignment = Alignment.Center,
+                                onClick = { confirmClearAll = false },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = "Cancel",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = spec.mutedText,
+                                    modifier = Modifier.padding(vertical = 12.dp)
+                                )
+                            }
+                            NeuSurface(
+                                depth = 1,
+                                shape = CircleShape,
+                                cornerRadiusDp = 22.dp,
+                                contentAlignment = Alignment.Center,
+                                onClick = {
+                                    confirmClearAll = false
+                                    editingId = null
+                                    onClearAllMemories()
                                 },
-                                style = MaterialTheme.typography.labelLarge,
-                                color = spec.errorText,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("memory_clear_all_button")
+                            ) {
+                                Text(
+                                    text = "Confirm Clear All",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = spec.errorText,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(vertical = 12.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        NeuSurface(
+                            depth = 1,
+                            shape = CircleShape,
+                            cornerRadiusDp = 22.dp,
+                            contentAlignment = Alignment.Center,
+                            onClick = { confirmClearAll = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("memory_clear_all_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(vertical = 12.dp, horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteForever,
+                                    contentDescription = null,
+                                    tint = spec.errorText,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Clear All Memories",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = spec.errorText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
             }
         }
-    }
-}
-
-private fun formatMemoryDate(ts: Long): String {
-    return try {
-        SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(ts))
-    } catch (_: Throwable) {
-        ""
     }
 }

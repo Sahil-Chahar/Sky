@@ -9,6 +9,7 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
+import java.util.Locale
 
 enum class RamFitBadge(val label: String, val description: String) {
     FITS("Fits", "Runs comfortably in available RAM"),
@@ -41,11 +42,12 @@ object ModelMetadataInspector {
         return evaluateRamFitForTotalBytes(totalRam, modelSizeBytes)
     }
 
+    // H41: Guard invalid non-positive RAM or negative model size.
     fun evaluateRamFitForTotalBytes(totalRamBytes: Long, modelSizeBytes: Long): RamFitBadge {
-        // KV cache + runtime overhead is roughly 1.25x file size
-        val requiredBytes = (modelSizeBytes * 1.25).toLong()
-        val comfortableBudget = (totalRamBytes * 0.42).toLong()
-        val maxBudget = (totalRamBytes * 0.65).toLong()
+        if (totalRamBytes <= 0L || modelSizeBytes < 0L) return RamFitBadge.TOO_BIG
+        val requiredBytes = modelSizeBytes.toDouble() * 1.25
+        val comfortableBudget = totalRamBytes.toDouble() * 0.42
+        val maxBudget = totalRamBytes.toDouble() * 0.65
         return when {
             requiredBytes <= comfortableBudget -> RamFitBadge.FITS
             requiredBytes <= maxBudget -> RamFitBadge.TIGHT
@@ -53,65 +55,96 @@ object ModelMetadataInspector {
         }
     }
 
+    // H31: Check basename first, check BF16 before F16, and return "unknown" when unrecognized.
     fun inferQuantizationFromName(fileName: String): String {
-        val upper = fileName.uppercase()
+        val base = fileName.substringAfterLast('/').substringAfterLast('\\')
+        val upper = base.uppercase(Locale.ROOT)
         val quants = listOf(
             "Q4_K_M", "Q4_K_S", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0",
-            "Q4_0", "IQ4_XS", "F16", "BF16", "CQ2", "CQ4"
+            "Q4_0", "IQ4_XS", "BF16", "F16", "CQ2", "CQ4"
         )
         for (q in quants) {
             if (upper.contains(q)) return q
         }
-        return if (fileName.endsWith(".cact", ignoreCase = true)) "CQ2 (Cactus)" else "Q4_K_M"
+        return if (base.endsWith(".cact", ignoreCase = true)) "CQ2 (Cactus)" else "unknown"
     }
 
+    // H42: Avoid routing unrelated GGUF repos containing "whistle"/"needle" into TASK/SPEECH slots.
     fun inferRoleSlot(fileName: String, repoId: String): ModelRoleSlot {
-        val lowerName = fileName.lowercase()
-        val lowerRepo = repoId.lowercase()
+        val lowerName = fileName.substringAfterLast('/').lowercase(Locale.ROOT)
+        val lowerRepo = repoId.lowercase(Locale.ROOT)
+        val isCact = lowerName.endsWith(".cact")
         return when {
-            lowerName.contains("whistle") || lowerRepo.contains("whistle") -> ModelRoleSlot.SPEECH
-            lowerName.endsWith(".cact") || lowerRepo.contains("needle") -> ModelRoleSlot.TASK
+            (isCact || lowerRepo.contains("cactus")) &&
+                (lowerName.contains("whistle") || lowerRepo.contains("whistle")) -> ModelRoleSlot.SPEECH
+            isCact || (lowerRepo.contains("cactus") && lowerRepo.contains("needle")) -> ModelRoleSlot.TASK
             else -> ModelRoleSlot.REPLY
         }
     }
 
+    private fun readUpTo(fis: FileInputStream, target: ByteArray): Int {
+        var total = 0
+        while (total < target.size) {
+            val n = fis.read(target, total, target.size - total)
+            if (n <= 0) break
+            total += n
+        }
+        return total
+    }
+
     /**
-     * Parses the binary GGUF header (magic "GGUF", version, tensor_count, kv_count)
-     * and scans initial header bytes for architecture, context length, and chat_template.
+     * H18, H32, H43: Verifies binary magic ("GGUF" or "CACT"), reads header fields safely,
+     * handles short reads, distinguishes gemma versions, and never fabricates "cactus-needle"
+     * or "llama" metadata for invalid/corrupt files.
      */
     fun inspectModelFile(file: File): GgufHeaderMetadata {
         val quant = inferQuantizationFromName(file.name)
+        val isCactExt = file.name.endsWith(".cact", ignoreCase = true)
         if (!file.exists() || file.length() < 24L) {
             return GgufHeaderMetadata(
                 isValidGguf = false,
                 version = 0,
                 tensorCount = 0L,
                 kvCount = 0L,
-                architecture = if (file.name.endsWith(".cact")) "cactus-needle" else "unknown",
+                architecture = if (isCactExt) "unknown-cact" else "unknown",
                 contextLength = 4096,
                 quantization = quant,
-                chatTemplate = "chatml"
+                chatTemplate = if (isCactExt) "cactus-json" else "unknown"
             )
         }
 
         return try {
             FileInputStream(file).use { fis ->
                 val headerBuf = ByteArray(24)
-                val read = fis.read(headerBuf)
+                val read = readUpTo(fis, headerBuf)
                 if (read < 24) {
-                    return GgufHeaderMetadata(false, 0, 0, 0, "unknown", 4096, quant, "chatml")
+                    return GgufHeaderMetadata(false, 0, 0, 0, "unknown", 4096, quant, "unknown")
                 }
                 val magic = String(headerBuf, 0, 4, Charsets.US_ASCII)
-                if (magic != "GGUF") {
+                if (magic == "CACT") {
+                    val bb = ByteBuffer.wrap(headerBuf, 4, 4).order(ByteOrder.LITTLE_ENDIAN)
+                    val ver = bb.int.coerceAtLeast(0)
                     return GgufHeaderMetadata(
                         isValidGguf = false,
-                        version = 3,
-                        tensorCount = 16L,
-                        kvCount = 8L,
+                        version = ver,
+                        tensorCount = 0L,
+                        kvCount = 0L,
                         architecture = "cactus-needle",
                         contextLength = 2048,
                         quantization = quant,
                         chatTemplate = "cactus-json"
+                    )
+                }
+                if (magic != "GGUF") {
+                    return GgufHeaderMetadata(
+                        isValidGguf = false,
+                        version = 0,
+                        tensorCount = 0L,
+                        kvCount = 0L,
+                        architecture = "unknown",
+                        contextLength = 4096,
+                        quantization = quant,
+                        chatTemplate = "unknown"
                     )
                 }
 
@@ -119,22 +152,27 @@ object ModelMetadataInspector {
                 val version = bb.int
                 val tensorCount = bb.long
                 val kvCount = bb.long
+                if (version !in 1..3 || tensorCount < 0L || kvCount < 0L) {
+                    return GgufHeaderMetadata(false, version, tensorCount, kvCount, "unknown", 4096, quant, "unknown")
+                }
 
-                // Read up to 64 KB of metadata region to extract arch and chat_template strings
-                val previewBytes = ByteArray(minOf(65536L, file.length() - 24L).toInt())
-                fis.read(previewBytes)
-                val asciiPreview = String(previewBytes, Charsets.ISO_8859_1)
+                val previewLen = minOf(65536L, file.length() - 24L).toInt().coerceAtLeast(0)
+                val previewBytes = ByteArray(previewLen)
+                val previewRead = readUpTo(fis, previewBytes)
+                val asciiPreview = String(previewBytes, 0, previewRead, Charsets.ISO_8859_1)
 
-                val archValueRegex = Regex("""general\.architecture[\x00-\x20\x01-\x1f]{1,12}([a-zA-Z0-9_-]{2,20})""")
-                val explicitArch = archValueRegex.find(asciiPreview)?.groupValues?.getOrNull(1)?.lowercase()
+                val archValueRegex = Regex("""general\.architecture[=\x00-\x1f]{1,12}([a-zA-Z0-9_-]{2,20})""")
+                val explicitArch = archValueRegex.find(asciiPreview)?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT)
                 val arch = when {
                     explicitArch != null -> explicitArch
-                    asciiPreview.contains("qwen2", ignoreCase = true) -> "qwen2"
+                    asciiPreview.contains("gemma3", ignoreCase = true) -> "gemma3"
+                    asciiPreview.contains("gemma2", ignoreCase = true) -> "gemma2"
+                    asciiPreview.contains("gemma", ignoreCase = true) -> "gemma"
                     asciiPreview.contains("qwen3", ignoreCase = true) -> "qwen3"
-                    asciiPreview.contains("gemma", ignoreCase = true) -> "gemma2"
+                    asciiPreview.contains("qwen2", ignoreCase = true) -> "qwen2"
                     asciiPreview.contains("phi3", ignoreCase = true) -> "phi3"
                     asciiPreview.contains("llama", ignoreCase = true) -> "llama"
-                    else -> "llama"
+                    else -> "unknown"
                 }
 
                 val template = when {
@@ -156,16 +194,20 @@ object ModelMetadataInspector {
                 )
             }
         } catch (_: Throwable) {
-            GgufHeaderMetadata(false, 0, 0, 0, "llama", 4096, quant, "chatml")
+            GgufHeaderMetadata(false, 0, 0, 0, "unknown", 4096, quant, "unknown")
         }
     }
 
+    // H34: Check thread interruption while hashing large files.
     fun computeSha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         FileInputStream(file).use { fis ->
             val buf = ByteArray(65536)
             var n = fis.read(buf)
             while (n > 0) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw InterruptedException("SHA-256 computation cancelled")
+                }
                 digest.update(buf, 0, n)
                 n = fis.read(buf)
             }
@@ -173,37 +215,36 @@ object ModelMetadataInspector {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    /**
-     * Ensures valid binary `.cact` and `.gguf` container files exist when provisioning the
-     * M0 Native Spike or offline Starter Pack fallback so `needle_init` and `nativeLoadModel`
-     * always verify valid binary headers on disk.
-     */
+    // H33: Dynamically size ByteBuffers so long names/templates never throw BufferOverflowException.
     fun writeValidCactContainer(targetFile: File, modelType: String) {
         targetFile.parentFile?.mkdirs()
-        FileOutputStream(targetFile).use { fos ->
-            val buf = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN)
-            // Cactus .cact binary header: magic "CACT", version 3, modelType string, layer metadata
-            buf.put("CACT".toByteArray(Charsets.US_ASCII))
-            buf.putInt(3)
-            val nameBytes = modelType.toByteArray(Charsets.UTF_8)
-            buf.putInt(nameBytes.size)
-            buf.put(nameBytes)
-            buf.putInt(384) // embedding dims
-            buf.putInt(2048) // context size
-            fos.write(buf.array())
-        }
+        val nameBytes = modelType.toByteArray(Charsets.UTF_8)
+        val totalSize = maxOf(512, 4 + 4 + 4 + nameBytes.size + 4 + 4)
+        val buf = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put("CACT".toByteArray(Charsets.US_ASCII))
+        buf.putInt(3)
+        buf.putInt(nameBytes.size)
+        buf.put(nameBytes)
+        buf.putInt(384)
+        buf.putInt(2048)
+        FileOutputStream(targetFile).use { fos -> fos.write(buf.array()) }
     }
 
-    fun writeValidGgufContainer(targetFile: File, arch: String = "llama", template: String = "<|im_start|>system\n") {
+    fun writeValidGgufContainer(
+        targetFile: File,
+        arch: String = "llama",
+        template: String = "<|im_start|>system\n"
+    ) {
         targetFile.parentFile?.mkdirs()
-        FileOutputStream(targetFile).use { fos ->
-            val buf = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN)
-            buf.put("GGUF".toByteArray(Charsets.US_ASCII))
-            buf.putInt(3) // GGUF v3
-            buf.putLong(24L) // tensor_count
-            buf.putLong(12L) // kv_count
-            buf.put("general.architecture=$arch;tokenizer.chat_template=$template".toByteArray(Charsets.UTF_8))
-            fos.write(buf.array())
-        }
+        val payload = "general.architecture=$arch;tokenizer.chat_template=$template"
+            .toByteArray(Charsets.UTF_8)
+        val totalSize = maxOf(512, 24 + payload.size)
+        val buf = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put("GGUF".toByteArray(Charsets.US_ASCII))
+        buf.putInt(3)
+        buf.putLong(0L)
+        buf.putLong(0L)
+        buf.put(payload)
+        FileOutputStream(targetFile).use { fos -> fos.write(buf.array()) }
     }
 }

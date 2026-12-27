@@ -3,7 +3,7 @@
     android:description="@string/widget_label"
     android:initialLayout="@layout/sky_widget_layout"
     android:minWidth="180dp"
-    android:minHeight="56dp"
+    android:minHeight="40dp"
     android:previewLayout="@layout/sky_widget_layout"
     android:resizeMode="horizontal|vertical"
     android:targetCellWidth="3"
