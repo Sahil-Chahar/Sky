@@ -5,35 +5,28 @@
     <!-- Network solely for Hugging Face Hub downloads & explicit web_search / OAuth -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
-    <!-- Audio / Voice Assistant / Haptics -->
+    <!-- Audio / Voice Assistant -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <uses-permission android:name="android.permission.VIBRATE" />
-    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
-    <!-- Notifications & Foreground User-Initiated Model Transfers -->
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
+    <!-- DND access for volume/DND tools -->
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
 
-    <!-- Device Tasks: Alarms, Timers, Calendar, Contacts, Calls, SMS, Torch, Settings, Bluetooth -->
+    <!-- Device Tasks: Alarms, Timers, Calendar, Contacts, Calls, SMS, Settings -->
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
     <uses-permission android:name="android.permission.READ_CALENDAR" />
     <uses-permission android:name="android.permission.WRITE_CALENDAR" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-permission android:name="android.permission.SEND_SMS" />
-    <uses-permission android:name="android.permission.CAMERA" />
-    <uses-permission android:name="android.permission.FLASHLIGHT" />
-    <uses-permission android:name="android.permission.BLUETOOTH" />
-    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
-    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission
         android:name="android.permission.WRITE_SETTINGS"
         tools:ignore="ProtectedPermissions" />
+
+    <!-- B14/B23: Removed unused CAMERA (setTorchMode needs none on API 23+), FLASHLIGHT,
+         ACCESS_WIFI_STATE, VIBRATE, MODIFY_AUDIO_SETTINGS, POST_NOTIFICATIONS,
+         FOREGROUND_SERVICE, RUN_USER_INITIATED_JOBS, and Bluetooth permissions. -->
 
     <uses-feature
         android:name="android.hardware.telephony"
@@ -87,7 +80,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Hugging Face OAuth 2.0 PKCE Redirect Callback -->
+            <!-- Hugging Face OAuth 2.0 PKCE Redirect Callback (B22: switch to verified HTTPS App Link when a domain is configured) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -103,6 +96,7 @@
         </activity>
 
         <!-- Translucent Digital Assistant Activity (ACTION_ASSIST, Voice Command, Search Long-Press) -->
+        <!-- B10: Added modern showWhenLocked and turnScreenOn attributes alongside legacy showOnLockScreen. -->
         <activity
             android:name=".assistant.SkyAssistActivity"
             android:excludeFromRecents="true"
@@ -110,8 +104,10 @@
             android:label="@string/assistant_service_label"
             android:launchMode="singleInstance"
             android:showOnLockScreen="true"
+            android:showWhenLocked="true"
             android:taskAffinity=""
             android:theme="@style/Theme.Sky.Translucent"
+            android:turnScreenOn="true"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.ASSIST" />
@@ -122,9 +118,9 @@
         </activity>
 
         <!-- VoiceInteractionService: Default Digital Assistant entry point (Power Button Long-Press) -->
+        <!-- I2+B1+A2: Removed directBootAware="true" until CE/DE storage split is implemented. -->
         <service
             android:name=".assistant.SkyVoiceInteractionService"
-            android:directBootAware="true"
             android:exported="true"
             android:label="@string/assistant_service_label"
             android:permission="android.permission.BIND_VOICE_INTERACTION">
@@ -139,7 +135,6 @@
         <!-- VoiceInteractionSessionService -->
         <service
             android:name=".assistant.SkyVoiceInteractionSessionService"
-            android:directBootAware="true"
             android:exported="true"
             android:permission="android.permission.BIND_VOICE_INTERACTION" />
 

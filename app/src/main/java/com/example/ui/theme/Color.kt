@@ -33,8 +33,11 @@ data class ThemeSpec(
     val accentText: Color,
     val hairline: Color,
     val successFill: Color = Color(0xFF2FBF71),
+    val onSuccessFill: Color = Color(0xFF0B1A10),
     val warningFill: Color = Color(0xFFF5A524),
-    val errorFill: Color = Color(0xFFE5484D),
+    val onWarningFill: Color = Color(0xFF1A1100),
+    val errorFill: Color = Color(0xFFC62828),
+    val onErrorFill: Color = Color(0xFFFFFFFF),
     val successText: Color,
     val warningText: Color,
     val errorText: Color
@@ -49,11 +52,11 @@ object SkyThemePalettes {
         hi = Color(0xFFFFFFFF),
         lo = Color(0xFFBCC8DA),
         primaryText = Color(0xFF1B2433),
-        mutedText = Color(0xFF5A687C),
+        mutedText = Color(0xFF4F5D70), // C25: >= 4.5:1 even on inset TL gradient
         accent = Color(0xFF1E88E5),
         accentFill = Color(0xFF1565C0),
         onAccentText = Color(0xFFFFFFFF),
-        accentText = Color(0xFF1565C0),
+        accentText = Color(0xFF125AA8), // C25: >= 4.5:1 even on inset TL gradient
         hairline = Color(0xFFD0DBE9),
         successText = Color(0xFF166938),
         warningText = Color(0xFF8A5000),
@@ -89,7 +92,7 @@ object SkyThemePalettes {
         accent = Color(0xFFC6613F),
         accentFill = Color(0xFFA84A2C),
         onAccentText = Color(0xFFFFFFFF),
-        accentText = Color(0xFFA84A2C),
+        accentText = Color(0xFF9F4427), // C25: >= 4.5:1 even on inset TL gradient
         hairline = Color(0xFFDCD3C4),
         successText = Color(0xFF166938),
         warningText = Color(0xFF8A5000),
@@ -121,7 +124,7 @@ object SkyThemePalettes {
         hi = Color(0xFFFFFFFF),
         lo = Color(0xFFC9CCD2),
         primaryText = Color(0xFF0D0D0D),
-        mutedText = Color(0xFF666677),
+        mutedText = Color(0xFF555566), // C25: >= 4.5:1 even on inset TL gradient
         accent = Color(0xFF0E8F6F),
         accentFill = Color(0xFF0B7259),
         onAccentText = Color(0xFFFFFFFF),
@@ -142,7 +145,7 @@ object SkyThemePalettes {
         mutedText = Color(0xFF9B9B9B),
         accent = Color(0xFF10A37F),
         accentFill = Color(0xFF10A37F),
-        onAccentText = Color(0xFF0D1714),
+        onAccentText = Color(0xFF050A09), // C5: >= 4.5:1 across all NeuSurface accent gradient stops
         accentText = Color(0xFF10A37F),
         hairline = Color(0xFF333333),
         successText = Color(0xFF4CD987),
@@ -194,7 +197,8 @@ object SkyThemePalettes {
     private fun relativeLuminance(color: Color): Double {
         fun channelLum(c: Float): Double {
             val v = c.toDouble()
-            return if (v <= 0.03928) v / 12.92 else ((v + 0.055) / 1.055).pow(2.4)
+            // C31: Exact IEC 61966-2-1 / WCAG 2.1 sRGB linearization threshold (0.04045).
+            return if (v <= 0.04045) v / 12.92 else ((v + 0.055) / 1.055).pow(2.4)
         }
         val r = channelLum(color.red)
         val g = channelLum(color.green)
