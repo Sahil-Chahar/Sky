@@ -1408,6 +1408,7 @@ fun SkyAssistantOverlayHost(
  * Quick Settings Tile (`SkyQuickSettingsTileService`) launching the translucent Sky Voice overlay.
  */
 class SkyQuickSettingsTileService : TileService() {
+    @android.annotation.SuppressLint("StartActivityAndCollapseDeprecated")
     override fun onClick() {
         super.onClick()
         val intent = Intent(this, SkyAssistActivity::class.java).apply {
