@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.io.File
 import java.util.Properties
 
 plugins {
@@ -170,7 +171,7 @@ android {
 }
 
 if (hasNdkToolchain && hasRequiredNdk) {
-  val prebuiltDir = java.io.File("$sdkRootPath/ndk/$requiredNdkVersion/toolchains/llvm/prebuilt")
+  val prebuiltDir = File("$sdkRootPath/ndk/$requiredNdkVersion/toolchains/llvm/prebuilt")
   val ompLib = if (prebuiltDir.isDirectory) {
     prebuiltDir.walkTopDown()
       .maxDepth(8)
