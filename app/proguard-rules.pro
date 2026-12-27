@@ -1,30 +1,21 @@
 # Add project specific ProGuard rules here.
-# Preserve line numbers for crash diagnostics.
--keepattributes SourceFile,LineNumberTable
--keepattributes Signature,InnerClasses,*Annotation*
+# You can control the set of applied configuration files using the
+# proguardFiles setting in build.gradle.
+#
+# For more details, see
+#   http://developer.android.com/guide/developing/tools/proguard.html
 
-# B3: Keep JNI bridge classes, native methods, and callbacks looked up via GetMethodID.
--keep class com.example.engine.LlamaNativeBridge {
-    native <methods>;
-    *;
-}
--keep class com.example.engine.LlamaNativeBridge$LlamaTokenCallback {
-    public boolean onToken(byte[]);
-}
--keepclassmembers class * implements com.example.engine.LlamaNativeBridge$LlamaTokenCallback {
-    public boolean onToken(byte[]);
-}
--keep class com.example.engine.CactusNativeBridge {
-    native <methods>;
-    *;
-}
+# If your project uses WebView with JS, uncomment the following
+# and specify the fully qualified class name to the JavaScript interface
+# class:
+#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
+#   public *;
+#}
 
-# Keep Room entities/DAOs and database constructors.
--keep class * extends androidx.room.RoomDatabase
--keep @androidx.room.Entity class * { *; }
--keep @androidx.room.Dao interface * { *; }
+# Uncomment this to preserve the line number information for
+# debugging stack traces.
+#-keepattributes SourceFile,LineNumberTable
 
-# Keep AndroidManifest-referenced components.
--keep class com.example.SkyApplication { *; }
--keep class com.example.MainActivity { *; }
--keep class com.example.assistant.** { *; }
+# If you keep the line number information, uncomment this to
+# hide the original source file name.
+#-renamesourcefileattribute SourceFile

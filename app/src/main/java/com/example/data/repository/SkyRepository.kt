@@ -1,6 +1,5 @@
 package com.example.data.repository
 
-import android.util.Log
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatSessionEntity
 import com.example.data.local.DownloadTaskEntity
@@ -12,12 +11,8 @@ import com.example.data.local.NoteEntity
 import com.example.data.local.SkyDao
 import com.example.data.local.TaskExecutionLogEntity
 import com.example.data.local.TodoItemEntity
-import com.example.data.local.safeTake
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.Locale
 
 data class SemanticSearchResult(
     val sessionId: Long?,
@@ -36,8 +31,7 @@ data class SemanticSearchResult(
  */
 class SkyRepository(
     private val dao: SkyDao,
-    private val modelsDir: File,
-    private val onAfterWipeCheckpoint: (suspend () -> Unit)? = null
+    private val modelsDir: File
 ) {
     val sessionsFlow: Flow<List<ChatSessionEntity>> = dao.observeSessions()
     val todosFlow: Flow<List<TodoItemEntity>> = dao.observeTodos()
@@ -63,13 +57,13 @@ class SkyRepository(
         if (sessionId != null && sessionId > 0L) {
             val existing = dao.getSessionById(sessionId)
             if (existing != null) {
-                dao.touchSession(existing.id, now)
+                dao.updateSession(existing.copy(updatedAt = now))
                 return existing.id
             }
         }
         return dao.insertSession(
             ChatSessionEntity(
-                title = title.trim().safeTake(64).ifBlank { "New Conversation" },
+                title = title.take(64).ifBlank { "New Conversation" },
                 createdAt = now,
                 updatedAt = now
             )
@@ -81,7 +75,11 @@ class SkyRepository(
         isGhostMode: Boolean
     ): Long {
         if (isGhostMode || message.sessionId <= 0L) return -1L
-        return dao.saveMessageIfSessionExists(message)
+        val id = dao.insertMessage(message)
+        dao.getSessionById(message.sessionId)?.let { session ->
+            dao.updateSession(session.copy(updatedAt = System.currentTimeMillis()))
+        }
+        return id
     }
 
     suspend fun updateMessage(message: ChatMessageEntity, isGhostMode: Boolean) {
@@ -90,21 +88,24 @@ class SkyRepository(
     }
 
     suspend fun deleteMessage(messageId: Long) {
-        dao.deleteMessageAndEmbedding(messageId)
+        dao.deleteMessageById(messageId)
+        dao.deleteEmbeddingForSource("MESSAGE", messageId)
     }
 
     suspend fun renameSession(sessionId: Long, newTitle: String) {
-        val cleaned = newTitle.trim().safeTake(64)
-        if (cleaned.isBlank()) return
-        dao.renameSessionById(sessionId, cleaned)
+        val existing = dao.getSessionById(sessionId) ?: return
+        dao.updateSession(existing.copy(title = newTitle.trim().ifBlank { existing.title }))
     }
 
     suspend fun togglePinSession(sessionId: Long) {
-        dao.togglePinSessionById(sessionId)
+        val existing = dao.getSessionById(sessionId) ?: return
+        dao.updateSession(existing.copy(isPinned = !existing.isPinned))
     }
 
     suspend fun deleteSession(sessionId: Long) {
-        dao.deleteSessionCascade(sessionId)
+        dao.deleteMessagesForSession(sessionId)
+        dao.deleteEmbeddingsForSession(sessionId)
+        dao.deleteSession(sessionId)
     }
 
     // --- Semantic Embeddings (`needle_embed`) ---
@@ -114,9 +115,7 @@ class SkyRepository(
         sessionId: Long?,
         text: String,
         vector: FloatArray,
-        isGhostMode: Boolean,
-        modelId: String = "needle3.cact",
-        modelVersion: Int = 3
+        isGhostMode: Boolean
     ) {
         if (isGhostMode || sourceId <= 0L || vector.isEmpty()) return
         val entity = EmbeddingEntity.fromFloatArray(
@@ -124,72 +123,54 @@ class SkyRepository(
             sourceId = sourceId,
             sessionId = sessionId,
             textPreview = text,
-            modelId = modelId,
-            modelVersion = modelVersion,
+            modelId = "needle3.cact",
+            modelVersion = 3,
             vector = vector
         )
-        dao.upsertEmbeddingIfSourceExists(entity)
+        dao.upsertEmbedding(entity)
     }
 
     suspend fun semanticSearch(
         queryVector: FloatArray,
         queryText: String,
-        topK: Int = 10,
-        modelId: String? = null,
-        modelVersion: Int? = null
+        topK: Int = 10
     ): List<SemanticSearchResult> {
-        if (topK <= 0) return emptyList()
-        val raw = if (queryVector.isNotEmpty()) {
-            dao.getEmbeddingsByDimension(queryVector.size)
-        } else {
-            dao.getAllEmbeddings()
+        val all = dao.getAllEmbeddings()
+        val lowerQuery = queryText.trim().lowercase()
+        return all.map { emb ->
+            val vec = emb.toFloatArray()
+            val cos = EmbeddingEntity.cosineSimilarity(queryVector, vec)
+            val keywordBoost = if (lowerQuery.isNotEmpty() &&
+                emb.textPreview.lowercase().contains(lowerQuery)
+            ) 0.25f else 0f
+            SemanticSearchResult(
+                sessionId = emb.sessionId,
+                sourceType = emb.sourceType,
+                sourceId = emb.sourceId,
+                textPreview = emb.textPreview,
+                score = (cos + keywordBoost).coerceAtMost(1.0f)
+            )
         }
-        return withContext(Dispatchers.Default) {
-            val lowerQuery = queryText.trim().lowercase(Locale.ROOT)
-            val allowKeywordBoost = lowerQuery.length >= 2
-            raw.asSequence()
-                .filter { emb ->
-                    (modelId == null || emb.modelId == modelId) &&
-                        (modelVersion == null || emb.modelVersion == modelVersion)
-                }
-                .map { emb ->
-                    val cos = if (queryVector.isNotEmpty()) {
-                        EmbeddingEntity.cosineSimilarity(queryVector, emb.toFloatArray())
-                    } else {
-                        0f
-                    }
-                    val keywordBoost = if (allowKeywordBoost &&
-                        emb.textPreview.lowercase(Locale.ROOT).contains(lowerQuery)
-                    ) 0.25f else 0f
-                    SemanticSearchResult(
-                        sessionId = emb.sessionId,
-                        sourceType = emb.sourceType,
-                        sourceId = emb.sourceId,
-                        textPreview = emb.textPreview,
-                        score = (cos + keywordBoost).coerceAtMost(1.0f)
-                    )
-                }
-                .filter { it.score >= 0.18f }
-                .sortedByDescending { it.score }
-                .take(topK)
-                .toList()
-        }
+            .filter { it.score >= 0.18f }
+            .sortedByDescending { it.score }
+            .take(topK)
     }
 
     // --- To-Dos & Notes ---
     suspend fun addTodo(title: String, dueNote: String? = null): Long {
-        val cleaned = title.trim()
-        if (cleaned.isBlank()) return -1L
-        return dao.insertTodo(TodoItemEntity(title = cleaned, dueNote = dueNote?.trim()?.takeIf { it.isNotEmpty() }))
+        return dao.insertTodo(TodoItemEntity(title = title.trim(), dueNote = dueNote))
     }
 
     suspend fun getTodosSnapshot(): List<TodoItemEntity> = dao.getTodosSnapshot()
 
     suspend fun setTodoCompleted(todoId: Long, completed: Boolean) {
-        dao.setTodoCompletedById(
-            todoId = todoId,
-            completed = completed,
-            completedAt = if (completed) System.currentTimeMillis() else null
+        val list = dao.getTodosSnapshot()
+        val target = list.find { it.id == todoId } ?: return
+        dao.updateTodo(
+            target.copy(
+                isCompleted = completed,
+                completedAt = if (completed) System.currentTimeMillis() else null
+            )
         )
     }
 
@@ -198,19 +179,12 @@ class SkyRepository(
     }
 
     suspend fun addNote(title: String, body: String): Long {
-        val cleanedBody = body.trim()
-        val cleanedTitle = title.trim()
-        if (cleanedBody.isBlank() && cleanedTitle.isBlank()) return -1L
-        return dao.insertNote(
-            NoteEntity(
-                title = cleanedTitle.ifBlank { cleanedBody.safeTake(36) },
-                body = cleanedBody
-            )
-        )
+        return dao.insertNote(NoteEntity(title = title.trim(), body = body.trim()))
     }
 
     suspend fun deleteNote(noteId: Long) {
-        dao.deleteNoteAndEmbedding(noteId)
+        dao.deleteNoteById(noteId)
+        dao.deleteEmbeddingForSource("NOTE", noteId)
     }
 
     // --- Persistent Memories ---
@@ -225,18 +199,12 @@ class SkyRepository(
         category: String = "fact",
         source: String = "manual"
     ): Long {
-        val text = content.trim()
-        if (text.isBlank()) return -1L
-        // PERF-B2: Skip exact case-insensitive duplicates among enabled memories.
-        if (dao.getMemoriesSnapshot().any { it.isEnabled && it.content.equals(text, ignoreCase = true) }) {
-            return 0L
-        }
         val now = System.currentTimeMillis()
         return dao.insertMemory(
             MemoryEntity(
-                content = text,
-                category = category.trim().ifBlank { "fact" },
-                source = source.ifBlank { "manual" },
+                content = content.trim(),
+                category = category.ifBlank { "fact" },
+                source = source,
                 isEnabled = true,
                 createdAt = now,
                 updatedAt = now
@@ -245,30 +213,34 @@ class SkyRepository(
     }
 
     suspend fun updateMemory(memoryId: Long, content: String, category: String) {
-        val text = content.trim()
-        if (text.isBlank()) return
-        dao.updateMemoryAndInvalidateEmbedding(
-            memoryId = memoryId,
-            content = text,
-            category = category.trim(),
-            updatedAt = System.currentTimeMillis()
+        val existing = dao.getMemoryById(memoryId) ?: return
+        dao.updateMemory(
+            existing.copy(
+                content = content.trim(),
+                category = category.ifBlank { existing.category },
+                updatedAt = System.currentTimeMillis()
+            )
         )
     }
 
     suspend fun setMemoryEnabled(memoryId: Long, enabled: Boolean) {
-        dao.setMemoryEnabledAndSyncEmbedding(
-            memoryId = memoryId,
-            enabled = enabled,
-            updatedAt = System.currentTimeMillis()
+        val existing = dao.getMemoryById(memoryId) ?: return
+        dao.updateMemory(
+            existing.copy(
+                isEnabled = enabled,
+                updatedAt = System.currentTimeMillis()
+            )
         )
     }
 
     suspend fun deleteMemory(memoryId: Long) {
-        dao.deleteMemoryAndEmbedding(memoryId)
+        dao.deleteMemoryById(memoryId)
+        dao.deleteEmbeddingForSource("MEMORY", memoryId)
     }
 
     suspend fun clearAllMemories() {
-        dao.clearAllMemoriesAndEmbeddings()
+        dao.wipeAllMemories()
+        dao.deleteAllMemoryEmbeddings()
     }
 
     // --- Task Execution Logs (Skipped in Ghost Mode) ---
@@ -283,15 +255,9 @@ class SkyRepository(
     suspend fun getTaskLogById(logId: Long): TaskExecutionLogEntity? =
         dao.getTaskLogById(logId)
 
-    suspend fun tryClaimTaskLogUndo(logId: Long): Boolean =
-        dao.tryClaimTaskLogUndo(logId) > 0
-
-    suspend fun releaseTaskLogUndoClaim(logId: Long) {
-        dao.releaseTaskLogUndoClaim(logId)
-    }
-
     suspend fun markTaskLogUndone(logId: Long) {
-        dao.tryClaimTaskLogUndo(logId)
+        val existing = dao.getTaskLogById(logId) ?: return
+        dao.updateTaskLog(existing.copy(isUndone = true))
     }
 
     // --- Models & Downloads ---
@@ -302,33 +268,24 @@ class SkyRepository(
         dao.getActiveModelForRole(slot.id)
 
     suspend fun registerInstalledModel(model: InstalledModelEntity, makeDefault: Boolean = true) {
-        dao.registerInstalledModelTx(model, makeDefault)
+        if (makeDefault) {
+            dao.clearActiveDefaultForRole(model.roleSlot)
+        }
+        dao.upsertInstalledModel(model.copy(isActiveDefault = makeDefault))
     }
 
-    suspend fun setDefaultModelForRole(modelId: String, slot: ModelRoleSlot): Boolean =
-        dao.setDefaultModelForRoleTx(modelId, slot.id)
-
-    private fun isInsideModelsDir(file: File): Boolean = try {
-        val base = modelsDir.canonicalFile
-        val target = file.canonicalFile
-        target.path.startsWith(base.path + File.separator) || target == base
-    } catch (_: Throwable) {
-        false
+    suspend fun setDefaultModelForRole(modelId: String, slot: ModelRoleSlot) {
+        dao.clearActiveDefaultForRole(slot.id)
+        dao.setActiveDefaultModel(modelId)
     }
 
     suspend fun deleteInstalledModel(model: InstalledModelEntity) {
-        withContext(Dispatchers.IO) {
-            try {
-                val f = File(model.localFilePath)
-                // D14: Ensure deletion path stays strictly inside modelsDir.
-                if (isInsideModelsDir(f) && f.canonicalFile != modelsDir.canonicalFile && f.exists() && !f.delete()) {
-                    Log.w(TAG, "Failed deleting model file: ${f.name}")
-                }
-            } catch (t: Throwable) {
-                Log.w(TAG, "Exception deleting model file: ${t.javaClass.simpleName}")
-            }
+        try {
+            val f = File(model.localFilePath)
+            if (f.exists()) f.delete()
+        } catch (_: Throwable) {
         }
-        dao.deleteInstalledModelAndPromoteFallback(model)
+        dao.deleteInstalledModel(model.modelId)
     }
 
     suspend fun upsertDownloadTask(task: DownloadTaskEntity) {
@@ -343,22 +300,18 @@ class SkyRepository(
     }
 
     suspend fun wipeAllData() {
-        dao.wipeAllTables()
-        withContext(Dispatchers.IO) {
-            onAfterWipeCheckpoint?.invoke()
-            try {
-                modelsDir.listFiles()?.forEach { child ->
-                    if (isInsideModelsDir(child) && !child.deleteRecursively()) {
-                        Log.w(TAG, "Failed deleting during wipe: ${child.name}")
-                    }
-                }
-            } catch (t: Throwable) {
-                Log.w(TAG, "Exception wiping modelsDir: ${t.javaClass.simpleName}")
-            }
+        dao.wipeAllMessages()
+        dao.wipeAllEmbeddings()
+        dao.wipeAllSessions()
+        dao.wipeAllTodos()
+        dao.wipeAllNotes()
+        dao.wipeAllMemories()
+        dao.clearTaskLogs()
+        dao.wipeAllDownloadTasks()
+        dao.wipeAllInstalledModels()
+        try {
+            modelsDir.listFiles()?.forEach { it.deleteRecursively() }
+        } catch (_: Throwable) {
         }
-    }
-
-    companion object {
-        private const val TAG = "SkyRepository"
     }
 }

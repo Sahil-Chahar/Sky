@@ -2,7 +2,6 @@ package com.example
 
 import android.app.Application
 import android.content.ComponentCallbacks2
-import android.util.Log
 import com.example.data.local.SkyDatabase
 import com.example.data.local.SkyEncryptedPrefs
 import com.example.data.repository.SkyRepository
@@ -10,7 +9,6 @@ import com.example.engine.InferenceBroker
 import com.example.hub.HuggingFaceHubClient
 import com.example.hub.ModelDownloadManager
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,36 +36,18 @@ class SkyApplication : Application() {
     lateinit var downloadManager: ModelDownloadManager
         private set
 
-    /** I20: Signals ViewModel/callers when startup bootstrap has finished without racing it. */
-    val bootstrapComplete = CompletableDeferred<Unit>()
-
     private val appScope = CoroutineScope(
-        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, t ->
-            Log.e(TAG, "Unhandled appScope error", t)
-        }
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
     )
 
     override fun onCreate() {
         super.onCreate()
         instance = this
 
-        val modelsDir = File(filesDir, "models")
+        val modelsDir = File(filesDir, "models").apply { mkdirs() }
         database = SkyDatabase.getInstance(this)
         encryptedPrefs = SkyEncryptedPrefs(this)
-        repository = SkyRepository(
-            dao = database.skyDao(),
-            modelsDir = modelsDir,
-            onAfterWipeCheckpoint = {
-                // D8: Truncate WAL and vacuum freed pages after wipe so deleted rows cannot persist.
-                try {
-                    val sqlDb = database.openHelper.writableDatabase
-                    sqlDb.query("PRAGMA wal_checkpoint(TRUNCATE)").use { it.moveToFirst() }
-                    sqlDb.execSQL("VACUUM")
-                } catch (t: Throwable) {
-                    Log.w(TAG, "Post-wipe WAL checkpoint/VACUUM failed: ${t.javaClass.simpleName}")
-                }
-            }
-        )
+        repository = SkyRepository(database.skyDao(), modelsDir)
         inferenceBroker = InferenceBroker(
             context = this,
             repository = repository,
@@ -84,30 +64,25 @@ class SkyApplication : Application() {
 
         appScope.launch {
             try {
-                modelsDir.mkdirs()
                 inferenceBroker.ensureDefaultModelsBootstrapped()
                 inferenceBroker.warmUpNeedleAndWhistle()
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (t: Throwable) {
-                Log.w(TAG, "Startup bootstrap failed", t)
-            } finally {
-                bootstrapComplete.complete(Unit)
+            } catch (_: Throwable) {
             }
         }
     }
 
-    // PERF-S5 / I4: Do not unload the model on UI_HIDDEN/RUNNING_LOW app switches.
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        ) {
             inferenceBroker.onTrimMemory()
         }
     }
 
     companion object {
-        private const val TAG = "SkyApplication"
-
         @Volatile
         private var instance: SkyApplication? = null
 

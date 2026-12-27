@@ -1,11 +1,8 @@
 package com.example.ui.screens
 
-import android.app.ActivityManager
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,11 +15,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -33,7 +30,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -51,12 +47,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,8 +59,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,19 +81,16 @@ fun ModelHubScreen(
     hubRepos: List<HubRepoItem>,
     repoFilesMap: Map<String, List<HubModelFile>>,
     loadingRepoIds: Set<String>,
-    hubLoading: Boolean = false,
     installedModels: List<InstalledModelEntity>,
     downloadTasks: List<DownloadTaskEntity>,
     gatedRepoBanner: Pair<String, String>?,
     hubStatusMessage: String?,
-    onDismissStatus: () -> Unit = {},
     onOpenDrawer: () -> Unit,
     onNavigateBackToChat: () -> Unit,
     onSearchHub: (String, Boolean) -> Unit,
     onLoadRepoFiles: (String) -> Unit,
     onDownloadStarterPack: () -> Unit,
     onStartDownload: (HubRepoItem, HubModelFile) -> Unit,
-    onResumeTask: ((DownloadTaskEntity) -> Unit)? = null,
     onFetchRepoUrl: (String) -> Unit,
     onPauseDownload: (String) -> Unit,
     onCancelDownload: (String) -> Unit,
@@ -115,43 +105,13 @@ fun ModelHubScreen(
     val context = LocalContext.current
     val spec = SkyTheme.spec
 
-    // S11: Use rememberSaveable for non-secret Hub state; keep tokenPasteInput strictly in memory (S2).
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    var replySearchQuery by rememberSaveable { mutableStateOf("") }
-    var taskSearchQuery by rememberSaveable { mutableStateOf("") }
-    var repoUrlInput by rememberSaveable { mutableStateOf("") }
-    var showAuthCard by rememberSaveable { mutableStateOf(false) }
+    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Reply GGUF, 1 = Task/Speech .cact, 2 = Installed
+    var searchQuery by remember { mutableStateOf("") }
+    var repoUrlInput by remember { mutableStateOf("") }
+    var showAuthCard by remember { mutableStateOf(false) }
     var tokenPasteInput by remember { mutableStateOf("") }
-    var oauthClientIdInput by rememberSaveable(settings.hfOAuthClientId) {
+    var oauthClientIdInput by remember(settings.hfOAuthClientId) {
         mutableStateOf(settings.hfOAuthClientId)
-    }
-    var pendingDeleteModelId by rememberSaveable { mutableStateOf<String?>(null) }
-
-    val activeSearchQuery = if (selectedTab == 1) taskSearchQuery else replySearchQuery
-
-    // S2 + S11: Clear pasted token once sign-in succeeds or auth card closes.
-    LaunchedEffect(settings.hasHfToken) {
-        if (settings.hasHfToken) {
-            tokenPasteInput = ""
-        }
-    }
-
-    // S8: Read total device RAM once outside LazyColumn item composition (zero per-row Binder IPC).
-    val totalRamBytes = remember(context) {
-        try {
-            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-            val info = ActivityManager.MemoryInfo()
-            am?.getMemoryInfo(info)
-            info.totalMem
-        } catch (_: Throwable) {
-            0L
-        }
-    }
-
-    val starterInstalled = remember(installedModels) {
-        installedModels.any {
-            it.repoId.startsWith("HuggingFaceTB/SmolLM2-360M", ignoreCase = true)
-        }
     }
 
     val safLauncher = rememberLauncherForActivityResult(
@@ -160,12 +120,7 @@ fun ModelHubScreen(
         if (uri != null) {
             val resolvedName = resolveSafDisplayName(context, uri)
                 ?: uri.lastPathSegment?.substringAfterLast('/')
-                ?: ""
-            val lower = resolvedName.lowercase(Locale.ROOT)
-            if (resolvedName.isBlank() || (!lower.endsWith(".gguf") && !lower.endsWith(".cact"))) {
-                Toast.makeText(context, "Select a .gguf or .cact model file.", Toast.LENGTH_LONG).show()
-                return@rememberLauncherForActivityResult
-            }
+                ?: "local_model.gguf"
             onImportLocalUri(uri, resolvedName)
         }
     }
@@ -180,7 +135,6 @@ fun ModelHubScreen(
             .background(spec.bg)
             .windowInsetsPadding(WindowInsets.statusBars)
             .windowInsetsPadding(WindowInsets.navigationBars)
-            .imePadding() // VA2
     ) {
         // Top Bar
         Row(
@@ -222,12 +176,7 @@ fun ModelHubScreen(
                     depth = if (showAuthCard) -1 else 1,
                     shape = CircleShape,
                     cornerRadiusDp = 24.dp,
-                    onClick = {
-                        val next = !showAuthCard
-                        showAuthCard = next
-                        // S2: Wipe pasted token when hiding the auth card.
-                        if (!next) tokenPasteInput = ""
-                    },
+                    onClick = { showAuthCard = !showAuthCard },
                     modifier = Modifier
                         .size(48.dp)
                         .testTag("hub_auth_toggle_button"),
@@ -244,18 +193,7 @@ fun ModelHubScreen(
                     depth = 1,
                     shape = CircleShape,
                     cornerRadiusDp = 24.dp,
-                    onClick = {
-                        // S6: Guard against devices without a document picker.
-                        try {
-                            safLauncher.launch(arrayOf("*/*"))
-                        } catch (t: Throwable) {
-                            Toast.makeText(
-                                context,
-                                "No file picker available on this device.",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    },
+                    onClick = { safLauncher.launch(arrayOf("*/*")) },
                     modifier = Modifier
                         .size(48.dp)
                         .testTag("hub_import_saf_button"),
@@ -266,47 +204,6 @@ fun ModelHubScreen(
                         contentDescription = "Import local .gguf or .cact file via SAF",
                         tint = spec.accentText
                     )
-                }
-            }
-        }
-
-        // S10: Sticky dismissible status banner pinned below top bar so it's always visible.
-        if (!hubStatusMessage.isNullOrBlank()) {
-            NeuSurface(
-                depth = 1,
-                shape = RoundedCornerShape(16.dp),
-                cornerRadiusDp = 16.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 4.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 14.dp, end = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = hubStatusMessage,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = spec.accentText,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(vertical = 10.dp)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clickable { onDismissStatus() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Dismiss status message",
-                            tint = spec.mutedText,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
                 }
             }
         }
@@ -336,13 +233,13 @@ fun ModelHubScreen(
                             color = spec.primaryText
                         )
                         Text(
-                            text = "Downloads SmolLM2 360M Instruct Q8_0 (~368 MiB) for fast on-device chat replies. Needle 3 and Whistle engines are bootstrapped locally.",
+                            text = "Downloads SmolLM2 360M Instruct Q8_0 (about 386 MB) for fast on-device chat replies. Needle 3 and Whistle engines are bootstrapped locally.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = spec.mutedText
                         )
                         NeuSurface(
-                            depth = if (starterInstalled) -1 else 1,
-                            accentFill = !starterInstalled,
+                            depth = 1,
+                            accentFill = true,
                             shape = CircleShape,
                             cornerRadiusDp = 22.dp,
                             contentAlignment = Alignment.Center,
@@ -355,15 +252,15 @@ fun ModelHubScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (starterInstalled) Icons.Rounded.CheckCircle else Icons.Rounded.CloudDownload,
+                                    imageVector = Icons.Rounded.CloudDownload,
                                     contentDescription = null,
-                                    tint = if (starterInstalled) spec.successText else spec.onAccentText,
+                                    tint = spec.onAccentText,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    text = if (starterInstalled) "Installed (Tap to Re-download)" else "Download Starter Pack",
+                                    text = "Download Starter Pack",
                                     style = MaterialTheme.typography.labelLarge,
-                                    color = if (starterInstalled) spec.successText else spec.onAccentText,
+                                    color = spec.onAccentText,
                                     maxLines = 1
                                 )
                             }
@@ -372,7 +269,7 @@ fun ModelHubScreen(
                 }
             }
 
-            // 2. Hugging Face Dual Auth Card
+            // 2. Hugging Face Dual Auth Card (OAuth 2.0 PKCE + Personal Access Token Paste)
             if (showAuthCard) {
                 item(key = "hf_auth_card") {
                     NeuSurface(
@@ -402,7 +299,7 @@ fun ModelHubScreen(
                                 color = spec.mutedText
                             )
 
-                            // S2: Password-masked token input with autocorrect disabled.
+                            // Option A: 1-Tap Personal Access Token Paste
                             NeuSurface(
                                 depth = -1,
                                 shape = RoundedCornerShape(16.dp),
@@ -413,11 +310,6 @@ fun ModelHubScreen(
                                     value = tokenPasteInput,
                                     onValueChange = { tokenPasteInput = it },
                                     singleLine = true,
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    keyboardOptions = KeyboardOptions(
-                                        keyboardType = KeyboardType.Password,
-                                        autoCorrectEnabled = false
-                                    ),
                                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = spec.primaryText),
                                     cursorBrush = SolidColor(spec.accent),
                                     modifier = Modifier
@@ -466,13 +358,12 @@ fun ModelHubScreen(
                                 NeuSurface(
                                     depth = 1,
                                     accentFill = true,
-                                    enabled = tokenPasteInput.isNotBlank(),
                                     shape = CircleShape,
                                     cornerRadiusDp = 20.dp,
                                     onClick = {
-                                        val clean = tokenPasteInput.trim()
-                                        if (clean.isNotEmpty()) {
-                                            onSaveHfToken(clean)
+                                        if (tokenPasteInput.isNotBlank()) {
+                                            onSaveHfToken(tokenPasteInput)
+                                            tokenPasteInput = ""
                                         }
                                     },
                                     modifier = Modifier
@@ -491,6 +382,7 @@ fun ModelHubScreen(
                                 }
                             }
 
+                            // Option B: OAuth 2.0 + PKCE (Configurable Client ID)
                             Text(
                                 text = "OAuth 2.0 + PKCE (Redirect: com.sky.assistant://oauth-callback)",
                                 style = MaterialTheme.typography.labelMedium,
@@ -532,7 +424,6 @@ fun ModelHubScreen(
                                 }
                                 NeuSurface(
                                     depth = 1,
-                                    enabled = oauthClientIdInput.isNotBlank(),
                                     shape = CircleShape,
                                     cornerRadiusDp = 20.dp,
                                     contentAlignment = Alignment.Center,
@@ -554,20 +445,12 @@ fun ModelHubScreen(
                             }
 
                             if (settings.hasHfToken) {
-                                // S9: Minimum 48dp touch height for sign-out button.
-                                Box(
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .clickable { onSignOutHf() }
-                                        .padding(horizontal = 4.dp),
-                                    contentAlignment = Alignment.CenterStart
-                                ) {
-                                    Text(
-                                        text = "Sign out & remove Keystore token",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = spec.errorText
-                                    )
-                                }
+                                Text(
+                                    text = "Sign out & remove Keystore token",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = spec.errorText,
+                                    modifier = Modifier.clickable { onSignOutHf() }
+                                )
                             }
                         }
                     }
@@ -614,7 +497,17 @@ fun ModelHubScreen(
                 }
             }
 
-            // 4. Active Downloads with Progress Rings
+            if (!hubStatusMessage.isNullOrBlank()) {
+                item(key = "hub_status_msg") {
+                    Text(
+                        text = hubStatusMessage,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = spec.accentText
+                    )
+                }
+            }
+
+            // 4. Active Downloads with Animated Progress Rings
             if (downloadTasks.isNotEmpty()) {
                 item(key = "active_downloads_header") {
                     Text(
@@ -628,32 +521,26 @@ fun ModelHubScreen(
                         task = task,
                         onPause = { onPauseDownload(task.taskId) },
                         onResume = {
-                            // S4: Preserve persisted roleSlot via onResumeTask.
-                            if (onResumeTask != null) {
-                                onResumeTask(task)
-                            } else {
-                                val slot = ModelRoleSlot.entries.find { it.id == task.roleSlot }
-                                    ?: ModelMetadataInspector.inferRoleSlot(task.fileName, task.repoId)
-                                onStartDownload(
-                                    HubRepoItem(
-                                        repoId = task.repoId,
-                                        displayName = task.displayName,
-                                        author = task.repoId.substringBefore("/"),
-                                        downloads = 0,
-                                        likes = 0,
-                                        isGated = false,
-                                        roleSlot = slot,
-                                        summary = ""
-                                    ),
-                                    HubModelFile(
-                                        fileName = task.fileName,
-                                        sizeBytes = task.totalBytes,
-                                        sha256 = task.expectedSha256,
-                                        quantization = ModelMetadataInspector.inferQuantizationFromName(task.fileName),
-                                        downloadUrl = task.downloadUrl
-                                    )
+                            val slot = ModelMetadataInspector.inferRoleSlot(task.fileName, task.repoId)
+                            onStartDownload(
+                                HubRepoItem(
+                                    repoId = task.repoId,
+                                    displayName = task.displayName,
+                                    author = task.repoId.substringBefore("/"),
+                                    downloads = 0,
+                                    likes = 0,
+                                    isGated = false,
+                                    roleSlot = slot,
+                                    summary = ""
+                                ),
+                                HubModelFile(
+                                    fileName = task.fileName,
+                                    sizeBytes = task.totalBytes,
+                                    sha256 = task.expectedSha256,
+                                    quantization = ModelMetadataInspector.inferQuantizationFromName(task.fileName),
+                                    downloadUrl = task.downloadUrl
                                 )
-                            }
+                            )
                         },
                         onCancel = { onCancelDownload(task.taskId) }
                     )
@@ -680,8 +567,7 @@ fun ModelHubScreen(
                             onClick = {
                                 selectedTab = idx
                                 if (idx < 2) {
-                                    val q = if (idx == 1) taskSearchQuery else replySearchQuery
-                                    onSearchHub(q, idx == 1)
+                                    onSearchHub(searchQuery, idx == 1)
                                 }
                             },
                             modifier = Modifier
@@ -703,6 +589,7 @@ fun ModelHubScreen(
             }
 
             if (selectedTab < 2) {
+                // Search Bar + Direct Repo URL Paste
                 item(key = "hub_search_bar") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         NeuSurface(
@@ -725,10 +612,10 @@ fun ModelHubScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 BasicTextField(
-                                    value = activeSearchQuery,
-                                    onValueChange = { q ->
-                                        if (selectedTab == 1) taskSearchQuery = q else replySearchQuery = q
-                                        onSearchHub(q, selectedTab == 1)
+                                    value = searchQuery,
+                                    onValueChange = {
+                                        searchQuery = it
+                                        onSearchHub(it, selectedTab == 1)
                                     },
                                     singleLine = true,
                                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = spec.primaryText),
@@ -737,7 +624,7 @@ fun ModelHubScreen(
                                         .weight(1f)
                                         .testTag("hub_search_input"),
                                     decorationBox = { inner ->
-                                        if (activeSearchQuery.isEmpty()) {
+                                        if (searchQuery.isEmpty()) {
                                             Text(
                                                 text = if (selectedTab == 0) {
                                                     "Search GGUF models (SmolLM2, Qwen, Llama)…"
@@ -753,17 +640,10 @@ fun ModelHubScreen(
                                         inner()
                                     }
                                 )
-                                // S5+VA4: Inline loading spinner while searching Hugging Face.
-                                if (hubLoading) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(18.dp),
-                                        strokeWidth = 2.dp,
-                                        color = spec.accentText
-                                    )
-                                }
                             }
                         }
 
+                        // Paste direct repo URL
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -800,14 +680,13 @@ fun ModelHubScreen(
                             }
                             NeuSurface(
                                 depth = 1,
-                                enabled = repoUrlInput.isNotBlank() && !hubLoading,
                                 shape = CircleShape,
                                 cornerRadiusDp = 20.dp,
                                 contentAlignment = Alignment.Center,
                                 onClick = {
-                                    val clean = repoUrlInput.trim()
-                                    if (clean.isNotEmpty()) {
-                                        onFetchRepoUrl(clean)
+                                    if (repoUrlInput.isNotBlank()) {
+                                        onFetchRepoUrl(repoUrlInput)
+                                        repoUrlInput = ""
                                     }
                                 }
                             ) {
@@ -823,15 +702,16 @@ fun ModelHubScreen(
                     }
                 }
 
-                // S14: Deduplicate repoId before LazyColumn keyed items.
-                val visibleRepos = remember(hubRepos, selectedTab) {
-                    hubRepos.filter { repo ->
-                        if (selectedTab == 1) repo.roleSlot != ModelRoleSlot.REPLY
-                        else repo.roleSlot == ModelRoleSlot.REPLY
-                    }.distinctBy { it.repoId }
+                // Filtered Hub Repo Cards with real file metadata and RAM-Fit Badges
+                val visibleRepos = hubRepos.filter { repo ->
+                    if (selectedTab == 1) {
+                        repo.roleSlot != ModelRoleSlot.REPLY
+                    } else {
+                        repo.roleSlot == ModelRoleSlot.REPLY
+                    }
                 }
 
-                if (visibleRepos.isEmpty() && !hubLoading) {
+                if (visibleRepos.isEmpty()) {
                     item(key = "empty_hub_repos") {
                         Text(
                             text = "No matching repositories loaded yet. Try searching above or paste a Hugging Face repo ID.",
@@ -846,16 +726,9 @@ fun ModelHubScreen(
                     val recommendedFile = repo.recommendedFile
                     val loadedFiles = repoFilesMap[repo.repoId]
                     val isLoadingFiles = repo.repoId in loadingRepoIds
-                    val ramFit = remember(recommendedFile?.sizeBytes, totalRamBytes) {
+                    val ramFit = remember(recommendedFile?.sizeBytes) {
                         val size = recommendedFile?.sizeBytes ?: 0L
-                        if (size > 0L && totalRamBytes > 0L) {
-                            ModelMetadataInspector.evaluateRamFitForTotalBytes(totalRamBytes, size)
-                        } else null
-                    }
-                    val recInstalled = remember(installedModels, repo.repoId, recommendedFile?.fileName) {
-                        recommendedFile != null && installedModels.any {
-                            it.repoId == repo.repoId && it.fileName == recommendedFile.fileName
-                        }
+                        if (size > 0L) ModelMetadataInspector.evaluateRamFit(context, size) else null
                     }
 
                     NeuSurface(
@@ -954,9 +827,9 @@ fun ModelHubScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                     NeuSurface(
-                                        depth = if (recInstalled) -1 else 1,
+                                        depth = 1,
                                         useCachedShadowForList = true,
-                                        accentFill = !recInstalled,
+                                        accentFill = true,
                                         shape = CircleShape,
                                         cornerRadiusDp = 20.dp,
                                         contentAlignment = Alignment.Center,
@@ -968,15 +841,15 @@ fun ModelHubScreen(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
                                             Icon(
-                                                imageVector = if (recInstalled) Icons.Rounded.CheckCircle else Icons.Rounded.CloudDownload,
-                                                contentDescription = if (recInstalled) "Installed" else "Download ${repo.displayName}",
-                                                tint = if (recInstalled) spec.successText else spec.onAccentText,
+                                                imageVector = Icons.Rounded.CloudDownload,
+                                                contentDescription = "Download ${repo.displayName}",
+                                                tint = spec.onAccentText,
                                                 modifier = Modifier.size(16.dp)
                                             )
                                             Text(
-                                                text = if (recInstalled) "Installed" else "Download",
+                                                text = "Download",
                                                 style = MaterialTheme.typography.labelLarge,
-                                                color = if (recInstalled) spec.successText else spec.onAccentText,
+                                                color = spec.onAccentText,
                                                 maxLines = 1
                                             )
                                         }
@@ -989,10 +862,12 @@ fun ModelHubScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = when {
-                                            isLoadingFiles -> "Fetching real files & sizes…"
-                                            loadedFiles != null && loadedFiles.isEmpty() -> "No downloadable .gguf/.cact files found"
-                                            else -> "Tap View Files for real quant sizes"
+                                        text = if (isLoadingFiles) {
+                                            "Fetching real files & sizes…"
+                                        } else if (loadedFiles != null && loadedFiles.isEmpty()) {
+                                            "No downloadable .gguf/.cact files found"
+                                        } else {
+                                            "Tap View Files for real quant sizes"
                                         },
                                         style = MaterialTheme.typography.labelMedium,
                                         color = spec.mutedText,
@@ -1003,7 +878,6 @@ fun ModelHubScreen(
                                     NeuSurface(
                                         depth = 1,
                                         useCachedShadowForList = true,
-                                        enabled = !isLoadingFiles,
                                         shape = CircleShape,
                                         cornerRadiusDp = 20.dp,
                                         contentAlignment = Alignment.Center,
@@ -1033,20 +907,16 @@ fun ModelHubScreen(
                                     }
                                 }
 
-                                // S7: Show ALL files returned by Hugging Face instead of silently taking 8.
                                 if (!loadedFiles.isNullOrEmpty()) {
                                     Column(
                                         verticalArrangement = Arrangement.spacedBy(6.dp),
                                         modifier = Modifier.padding(top = 4.dp)
                                     ) {
-                                        loadedFiles.forEach { file ->
-                                            val fileFit = remember(file.sizeBytes, totalRamBytes) {
-                                                if (file.sizeBytes > 0L && totalRamBytes > 0L) {
-                                                    ModelMetadataInspector.evaluateRamFitForTotalBytes(totalRamBytes, file.sizeBytes)
+                                        loadedFiles.take(8).forEach { file ->
+                                            val fileFit = remember(file.sizeBytes) {
+                                                if (file.sizeBytes > 0L) {
+                                                    ModelMetadataInspector.evaluateRamFit(context, file.sizeBytes)
                                                 } else null
-                                            }
-                                            val fileInstalled = installedModels.any {
-                                                it.repoId == repo.repoId && it.fileName == file.fileName
                                             }
                                             val fitColor = when (fileFit) {
                                                 RamFitBadge.FITS -> spec.successText
@@ -1085,18 +955,18 @@ fun ModelHubScreen(
                                                         )
                                                     }
                                                     NeuSurface(
-                                                        depth = if (fileInstalled) -1 else 1,
+                                                        depth = 1,
                                                         useCachedShadowForList = true,
-                                                        accentFill = !fileInstalled,
+                                                        accentFill = true,
                                                         shape = CircleShape,
                                                         cornerRadiusDp = 18.dp,
                                                         contentAlignment = Alignment.Center,
                                                         onClick = { onStartDownload(repo, file) }
                                                     ) {
                                                         Text(
-                                                            text = if (fileInstalled) "Saved" else "Get",
+                                                            text = "Get",
                                                             style = MaterialTheme.typography.labelMedium,
-                                                            color = if (fileInstalled) spec.successText else spec.onAccentText,
+                                                            color = spec.onAccentText,
                                                             maxLines = 1,
                                                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                                                         )
@@ -1124,7 +994,6 @@ fun ModelHubScreen(
                 }
 
                 items(installedModels, key = { it.modelId }) { model ->
-                    val confirmingDelete = pendingDeleteModelId == model.modelId
                     NeuSurface(
                         depth = 1,
                         useCachedShadowForList = true,
@@ -1138,7 +1007,7 @@ fun ModelHubScreen(
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
@@ -1150,38 +1019,18 @@ fun ModelHubScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "Role: ${model.roleSlot.uppercase(Locale.ROOT)} · Arch: ${model.architecture} · Quant: ${model.quantization}",
+                                        text = "Role: ${model.roleSlot.uppercase()} · Arch: ${model.architecture} · Quant: ${model.quantization}",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = spec.accentText
                                     )
                                 }
-                                // S9: 48dp touch target + tap-again delete confirmation.
-                                Box(
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Delete model",
+                                    tint = spec.mutedText,
                                     modifier = Modifier
-                                        .size(48.dp)
-                                        .clickable {
-                                            if (confirmingDelete) {
-                                                pendingDeleteModelId = null
-                                                onDeleteInstalledModel(model)
-                                            } else {
-                                                pendingDeleteModelId = model.modelId
-                                            }
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.DeleteOutline,
-                                        contentDescription = if (confirmingDelete) "Confirm delete model" else "Delete model",
-                                        tint = if (confirmingDelete) spec.errorText else spec.mutedText,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                            }
-                            if (confirmingDelete) {
-                                Text(
-                                    text = "Tap the trash icon again to delete this model file from disk.",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = spec.errorText
+                                        .size(22.dp)
+                                        .clickable { onDeleteInstalledModel(model) }
                                 )
                             }
 
@@ -1196,13 +1045,8 @@ fun ModelHubScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                val shaDisplay = when {
-                                    model.sha256.isBlank() -> "Not computed"
-                                    model.sha256.length > 16 -> "${model.sha256.take(16)}…"
-                                    else -> model.sha256
-                                }
                                 Text(
-                                    text = "SHA-256: $shaDisplay",
+                                    text = "SHA-256: ${model.sha256.take(16)}…",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = spec.mutedText
                                 )
@@ -1212,11 +1056,10 @@ fun ModelHubScreen(
                                     shape = CircleShape,
                                     cornerRadiusDp = 18.dp,
                                     contentAlignment = Alignment.Center,
-                                    // S13: Do not reset KV cache when tapping the already-active default model.
-                                    onClick = if (model.isActiveDefault) null else ({ onSetDefaultModel(model) })
+                                    onClick = { onSetDefaultModel(model) }
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
@@ -1253,12 +1096,10 @@ private fun DownloadTaskRow(
     onCancel: () -> Unit
 ) {
     val spec = SkyTheme.spec
-    val hasTotal = task.totalBytes > 0L
-    val rawProgress = if (hasTotal) {
+    val rawProgress = if (task.totalBytes > 0L) {
         (task.downloadedBytes.toFloat() / task.totalBytes.toFloat()).coerceIn(0f, 1f)
     } else 0f
     val animatedProgress by animateFloatAsState(rawProgress, label = "dlRingProgress")
-    val isCompleted = task.status == "COMPLETED"
 
     NeuSurface(
         depth = 1,
@@ -1270,46 +1111,34 @@ private fun DownloadTaskRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 14.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
+                .padding(14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // S12: Indeterminate ring when totalBytes is unknown (<= 0).
+            // Animated Neumorphic Progress Ring
             Box(
                 modifier = Modifier.size(44.dp),
                 contentAlignment = Alignment.Center
             ) {
-                if (!hasTotal && task.status == "DOWNLOADING") {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(36.dp),
-                        strokeWidth = 3.5.dp,
-                        color = spec.accent
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val stroke = 4.dp.toPx()
+                    drawCircle(
+                        color = spec.lo,
+                        style = Stroke(width = stroke)
                     )
-                } else {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val stroke = 4.dp.toPx()
-                        drawCircle(
-                            color = spec.lo,
-                            style = Stroke(width = stroke)
-                        )
-                        drawArc(
-                            color = if (isCompleted) spec.successFill else spec.accent,
-                            startAngle = -90f,
-                            sweepAngle = if (isCompleted) 360f else animatedProgress * 360f,
-                            useCenter = false,
-                            style = Stroke(width = stroke, cap = StrokeCap.Round)
-                        )
-                    }
-                    Text(
-                        text = when {
-                            isCompleted -> "100%"
-                            hasTotal -> "${(animatedProgress * 100).toInt()}%"
-                            else -> "…"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = spec.primaryText
+                    drawArc(
+                        color = spec.accent,
+                        startAngle = -90f,
+                        sweepAngle = animatedProgress * 360f,
+                        useCenter = false,
+                        style = Stroke(width = stroke, cap = StrokeCap.Round)
                     )
                 }
+                Text(
+                    text = "${(animatedProgress * 100).toInt()}%",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = spec.primaryText
+                )
             }
 
             Column(modifier = Modifier.weight(1f)) {
@@ -1320,13 +1149,8 @@ private fun DownloadTaskRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                val sizeLabel = if (hasTotal) {
-                    "${formatSizeMb(task.downloadedBytes)} / ${formatSizeMb(task.totalBytes)}"
-                } else {
-                    "${formatSizeMb(task.downloadedBytes)} downloaded"
-                }
                 Text(
-                    text = "${task.status} · $sizeLabel",
+                    text = "${task.status} · ${formatSizeMb(task.downloadedBytes)} / ${formatSizeMb(task.totalBytes)}",
                     style = MaterialTheme.typography.labelMedium,
                     color = spec.mutedText,
                     maxLines = 1,
@@ -1341,56 +1165,40 @@ private fun DownloadTaskRow(
                 }
             }
 
-            // S1 + S3 + S9: 48dp targets, QUEUED pause, GATED_403 resume, honest Dismiss on COMPLETED.
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (task.status == "DOWNLOADING" || task.status == "QUEUED") {
-                    Box(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clickable { onPause() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Pause,
-                            contentDescription = "Pause download",
-                            tint = spec.primaryText,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                } else if (task.status == "PAUSED" || task.status == "FAILED" || task.status == "GATED_403") {
-                    Box(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clickable { onResume() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = "Resume download",
-                            tint = spec.accentText,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clickable { onCancel() },
-                    contentAlignment = Alignment.Center
-                ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (task.status == "DOWNLOADING") {
                     Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = if (isCompleted) "Dismiss completed download" else "Cancel download",
-                        tint = spec.mutedText,
-                        modifier = Modifier.size(20.dp)
+                        imageVector = Icons.Rounded.Pause,
+                        contentDescription = "Pause download",
+                        tint = spec.primaryText,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clickable { onPause() }
+                    )
+                } else if (task.status == "PAUSED" || task.status == "FAILED") {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "Resume download",
+                        tint = spec.accentText,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clickable { onResume() }
                     )
                 }
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Cancel download",
+                    tint = spec.mutedText,
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clickable { onCancel() }
+                )
             }
         }
     }
 }
 
-private fun resolveSafDisplayName(context: Context, uri: Uri): String? {
+private fun resolveSafDisplayName(context: android.content.Context, uri: Uri): String? {
     return try {
         context.contentResolver.query(
             uri,
@@ -1409,31 +1217,20 @@ private fun resolveSafDisplayName(context: Context, uri: Uri): String? {
     }
 }
 
-private fun safeOpenUrl(context: Context, url: String) {
-    // S14: Require https scheme and inform user if no browser can handle the link.
-    val parsed = try {
-        Uri.parse(url)
-    } catch (_: Throwable) {
-        null
-    }
-    if (parsed == null || !parsed.scheme.equals("https", ignoreCase = true)) {
-        Toast.makeText(context, "Invalid or non-HTTPS URL.", Toast.LENGTH_SHORT).show()
-        return
-    }
+private fun safeOpenUrl(context: android.content.Context, url: String) {
     try {
-        val intent = Intent(Intent.ACTION_VIEW, parsed).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(intent)
     } catch (_: Throwable) {
-        Toast.makeText(context, "No browser app found to open link.", Toast.LENGTH_SHORT).show()
     }
 }
 
 private fun formatSizeMb(bytes: Long): String {
-    if (bytes <= 0L) return "0 MiB"
-    val mib = bytes / (1024.0 * 1024.0)
-    return if (mib >= 1024.0) {
-        String.format(Locale.US, "%.2f GiB", mib / 1024.0)
+    if (bytes <= 0L) return "Size unknown"
+    val mb = bytes / (1024.0 * 1024.0)
+    return if (mb >= 1024.0) {
+        String.format(Locale.US, "%.2f GB", mb / 1024.0)
     } else {
-        String.format(Locale.US, "%.1f MiB", mib)
+        String.format(Locale.US, "%.1f MB", mb)
     }
 }

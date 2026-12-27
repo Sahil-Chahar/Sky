@@ -4,18 +4,11 @@ import android.app.assist.AssistContent
 import android.app.assist.AssistStructure
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.Bundle
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
 import android.speech.RecognitionService
-import android.speech.SpeechRecognizer
-import android.text.InputType
-import android.util.Log
-import android.view.View
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -29,14 +22,10 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.SkyApplication
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 /**
  * System-wide Digital Assistant Service (`BIND_VOICE_INTERACTION`).
@@ -54,27 +43,9 @@ class SkyVoiceInteractionService : VoiceInteractionService() {
                 SkyApplication.from(this@SkyVoiceInteractionService)
                     .inferenceBroker
                     .warmUpNeedleAndWhistle()
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                Log.w(TAG, "Assistant warm-up failed", t)
+            } catch (_: Throwable) {
             }
         }
-    }
-
-    override fun onShutdown() {
-        // A27: Cancel background warm-up work when assistant service shuts down.
-        serviceScope.cancel()
-        super.onShutdown()
-    }
-
-    override fun onDestroy() {
-        serviceScope.cancel()
-        super.onDestroy()
-    }
-
-    companion object {
-        private const val TAG = "SkyVoiceInteractionSvc"
     }
 }
 
@@ -90,11 +61,10 @@ class SkyVoiceInteractionSessionService : VoiceInteractionSessionService() {
  *
  * Manually wires `ViewTreeLifecycleOwner`, `ViewTreeViewModelStoreOwner`, and
  * `ViewTreeSavedStateRegistryOwner` on the session window's decor view so Compose works
- * outside `ComponentActivity` (SkyAssistantOverlayHost also guards missing Activity owners, A1).
+ * outside `ComponentActivity`.
  *
  * Captures `AssistStructure` in `onHandleAssist` for "Ask about this screen" (which is
- * routed strictly to the Reply GGUF path with all tools disabled), skipping password and
- * sensitive autofill fields (A7).
+ * routed strictly to the Reply GGUF path with all tools disabled).
  */
 class SkyVoiceInteractionSession(context: Context) :
     VoiceInteractionSession(context),
@@ -105,8 +75,7 @@ class SkyVoiceInteractionSession(context: Context) :
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val store = ViewModelStore()
     private val savedStateController = SavedStateRegistryController.create(this)
-    private val screenContextState = MutableStateFlow<String?>(null)
-    private val sessionGeneration = MutableStateFlow(0)
+    private var extractedScreenText: String? = null
 
     override val lifecycle: Lifecycle
         get() = lifecycleRegistry
@@ -117,50 +86,14 @@ class SkyVoiceInteractionSession(context: Context) :
     override val savedStateRegistry: SavedStateRegistry
         get() = savedStateController.savedStateRegistry
 
-    private fun moveToState(target: Lifecycle.State) {
-        // A29: Prevent redundant or invalid lifecycle event churn on repeated onShow/onHide calls.
-        val current = lifecycleRegistry.currentState
-        if (current == target || current == Lifecycle.State.DESTROYED) return
-        if (target == Lifecycle.State.CREATED && current == Lifecycle.State.INITIALIZED) {
-            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-        } else if (target == Lifecycle.State.RESUMED) {
-            if (current == Lifecycle.State.INITIALIZED) {
-                lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-            }
-            if (lifecycleRegistry.currentState == Lifecycle.State.CREATED) {
-                lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-            }
-            if (lifecycleRegistry.currentState == Lifecycle.State.STARTED) {
-                lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
-            }
-        } else if (target == Lifecycle.State.CREATED) {
-            if (current == Lifecycle.State.RESUMED) {
-                lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
-            }
-            if (lifecycleRegistry.currentState == Lifecycle.State.STARTED) {
-                lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-            }
-        } else if (target == Lifecycle.State.DESTROYED) {
-            if (current == Lifecycle.State.RESUMED) {
-                lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
-            }
-            if (lifecycleRegistry.currentState == Lifecycle.State.STARTED) {
-                lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-            }
-            if (lifecycleRegistry.currentState != Lifecycle.State.INITIALIZED) {
-                lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
-            }
-        }
-    }
-
     override fun onCreate() {
         super.onCreate()
         savedStateController.performAttach()
         savedStateController.performRestore(null)
-        moveToState(Lifecycle.State.CREATED)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
     }
 
-    override fun onCreateContentView(): View {
+    override fun onCreateContentView(): android.view.View {
         val decorView = window?.window?.decorView
         if (decorView != null) {
             decorView.setViewTreeLifecycleOwner(this)
@@ -173,12 +106,8 @@ class SkyVoiceInteractionSession(context: Context) :
             setViewTreeViewModelStoreOwner(this@SkyVoiceInteractionSession)
             setViewTreeSavedStateRegistryOwner(this@SkyVoiceInteractionSession)
             setContent {
-                val screenCtx by screenContextState.collectAsState()
-                val resetKey by sessionGeneration.collectAsState()
-                // A3: Reactive StateFlows ensure fresh assist context and clean state on every show.
                 SkyAssistantOverlayHost(
-                    initialScreenContext = screenCtx,
-                    resetKey = resetKey,
+                    initialScreenContext = extractedScreenText,
                     onDismissOverlay = { hide() }
                 )
             }
@@ -187,31 +116,30 @@ class SkyVoiceInteractionSession(context: Context) :
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        sessionGeneration.value = sessionGeneration.value + 1
-        moveToState(Lifecycle.State.RESUMED)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
     }
 
     override fun onHide() {
-        moveToState(Lifecycle.State.CREATED)
-        screenContextState.value = null
-        sessionGeneration.value = sessionGeneration.value + 1
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        extractedScreenText = null
         super.onHide()
     }
 
     override fun onDestroy() {
-        moveToState(Lifecycle.State.DESTROYED)
-        screenContextState.value = null
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         store.clear()
         super.onDestroy()
     }
 
-    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+    @androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.Q)
     override fun onHandleAssist(state: AssistState) {
-        // A20: Do not call super.onHandleAssist(state), which re-invokes the deprecated overload
-        // for index 0 and duplicates extraction. Extract only the primary assist window (index 0).
-        if (state.index != 0) return
+        super.onHandleAssist(state)
         val structure = state.assistStructure
-        screenContextState.value = structure?.let { extractVisibleTextFromAssistStructure(it) }
+        if (structure != null) {
+            extractedScreenText = extractVisibleTextFromAssistStructure(structure)
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -220,104 +148,43 @@ class SkyVoiceInteractionSession(context: Context) :
         structure: AssistStructure?,
         content: AssistContent?
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return
         super.onHandleAssist(data, structure, content)
-        screenContextState.value = structure?.let { extractVisibleTextFromAssistStructure(it) }
+        if (structure != null) {
+            extractedScreenText = extractVisibleTextFromAssistStructure(structure)
+        }
     }
 
     companion object {
-        const val MAX_SCREEN_CONTEXT_CHARS = 1200
-        private const val MAX_TRAVERSE_DEPTH = 32
-
-        private val SENSITIVE_AUTOFILL_HINTS = listOf(
-            "password", "passcode", "pin", "cvv", "cvc",
-            "creditcard", "cardnumber", "cc-", "ssn", "bank"
-        )
-
-        fun extractVisibleTextFromAssistStructure(
-            structure: AssistStructure,
-            maxChars: Int = MAX_SCREEN_CONTEXT_CHARS
-        ): String {
+        fun extractVisibleTextFromAssistStructure(structure: AssistStructure): String {
             val sb = StringBuilder()
             val windowCount = structure.windowNodeCount
             for (i in 0 until windowCount) {
-                if (sb.length >= maxChars) break
                 val winNode = structure.getWindowNodeAt(i)
-                val title = winNode.title?.toString()?.trim()
+                val title = winNode.title?.toString()
                 if (!title.isNullOrBlank()) {
-                    appendBounded(sb, "Window: $title\n", maxChars)
+                    sb.append("Window: ").append(title).append('\n')
                 }
-                if (sb.length < maxChars) {
-                    traverseViewNode(winNode.rootViewNode, sb, maxChars, depth = 0)
-                }
+                traverseViewNode(winNode.rootViewNode, sb, maxChars = 1200)
             }
             return sb.toString().trim()
-        }
-
-        private fun appendBounded(sb: StringBuilder, piece: String, maxChars: Int) {
-            val remaining = maxChars - sb.length
-            if (remaining <= 0 || piece.isEmpty()) return
-            if (piece.length <= remaining) {
-                sb.append(piece)
-            } else {
-                sb.append(piece, 0, remaining)
-            }
-        }
-
-        private fun isPasswordOrSensitiveNode(node: AssistStructure.ViewNode): Boolean {
-            val inputType = node.inputType
-            val inputClass = inputType and InputType.TYPE_MASK_CLASS
-            val variation = inputType and InputType.TYPE_MASK_VARIATION
-            if (inputClass == InputType.TYPE_CLASS_TEXT && (
-                    variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                        variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
-                        variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
-                    )
-            ) {
-                return true
-            }
-            if (inputClass == InputType.TYPE_CLASS_NUMBER &&
-                variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            ) {
-                return true
-            }
-            val hints = node.autofillHints
-            if (hints != null) {
-                for (hint in hints) {
-                    val lower = hint.lowercase(Locale.ROOT)
-                    if (SENSITIVE_AUTOFILL_HINTS.any { lower.contains(it) }) {
-                        return true
-                    }
-                }
-            }
-            return false
         }
 
         private fun traverseViewNode(
             node: AssistStructure.ViewNode?,
             sb: StringBuilder,
-            maxChars: Int,
-            depth: Int
+            maxChars: Int
         ) {
-            // A21: Cap recursion depth and enforce maxChars strictly before every append.
-            if (node == null || depth > MAX_TRAVERSE_DEPTH || sb.length >= maxChars) return
-            // A7: Skip hidden/invisible views and password/sensitive autofill inputs.
-            if (node.visibility != View.VISIBLE || node.alpha <= 0.01f) return
-            if (isPasswordOrSensitiveNode(node)) return
-
+            if (node == null || sb.length >= maxChars) return
             val text = node.text?.toString()?.trim()
             val desc = node.contentDescription?.toString()?.trim()
-            // A37: Keep valid single-character text/labels (digits, icons, choices).
-            if (!text.isNullOrEmpty()) {
-                appendBounded(sb, text, maxChars)
-                appendBounded(sb, " ", maxChars)
-            } else if (!desc.isNullOrEmpty()) {
-                appendBounded(sb, desc, maxChars)
-                appendBounded(sb, " ", maxChars)
+            if (!text.isNullOrBlank() && text.length > 1) {
+                sb.append(text).append(' ')
+            } else if (!desc.isNullOrBlank() && desc.length > 1) {
+                sb.append(desc).append(' ')
             }
             for (i in 0 until node.childCount) {
                 if (sb.length >= maxChars) break
-                traverseViewNode(node.getChildAt(i), sb, maxChars, depth + 1)
+                traverseViewNode(node.getChildAt(i), sb, maxChars)
             }
         }
     }
@@ -325,30 +192,16 @@ class SkyVoiceInteractionSession(context: Context) :
 
 /**
  * Required by Android's VoiceInteractionService validation on several OEM builds.
- * Sky performs speech capture directly through `SkySpeechToText`, so this stub fails fast
- * instead of hanging external callers (A22).
  */
 class SkyRecognitionService : RecognitionService() {
     override fun onStartListening(intent: Intent?, listener: Callback?) {
-        try {
-            listener?.error(SpeechRecognizer.ERROR_CLIENT)
-        } catch (t: Throwable) {
-            Log.w(TAG, "Failed to report RecognitionService error", t)
-        }
+        listener?.beginningOfSpeech()
     }
 
     override fun onCancel(listener: Callback?) {
     }
 
     override fun onStopListening(listener: Callback?) {
-        try {
-            listener?.endOfSpeech()
-        } catch (t: Throwable) {
-            Log.w(TAG, "Failed to signal endOfSpeech", t)
-        }
-    }
-
-    companion object {
-        private const val TAG = "SkyRecognitionSvc"
+        listener?.endOfSpeech()
     }
 }

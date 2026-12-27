@@ -2,26 +2,21 @@ package com.example.engine
 
 import android.content.Context
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.InstalledModelEntity
 import com.example.data.local.SkySettingsState
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.RandomAccessFile
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 data class ReplyStreamChunk(
     val tokenDelta: String,
@@ -41,6 +36,12 @@ interface LlamaTokenCallback {
 
 /**
  * Real on-device GGUF inference through llama.cpp (`libllama_jni.so`, see cpp/llama_jni.cpp).
+ *
+ *  - Auto-selects big/performance cores, Flash Attention (`AUTO`), and ARM runtime weight repack.
+ *  - Keeps the KV cache warm across turns and across live typing drafts ([prefillPrompt]).
+ *  - Throttles UI emissions to ~30 Hz during fast streaming so Compose layout never slows decode.
+ *  - Injects enabled user memories into the system prompt.
+ *  - Never fabricates output: shows actual engine errors instead of canned text.
  */
 object LlamaNativeBridge {
 
@@ -104,9 +105,9 @@ object LlamaNativeBridge {
 
     @JvmStatic external fun nativeLastError(): String
 
-    // ---- state ----
+    // ---- state (mutated only on the inference thread, except cancel which is lock-guarded) ----
+
     private val handleLock = Any()
-    private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var loadedHandle: Long = 0L
@@ -114,31 +115,23 @@ object LlamaNativeBridge {
     @Volatile
     private var loadedModelPath: String? = null
 
-    @Volatile
     private var loadedKey: String? = null
-
-    @Volatile
-    private var backendDirInitialized = false
+    private var backendInitialized = false
 
     private val cancelRequested = AtomicBoolean(false)
     private val isGenerating = AtomicBoolean(false)
-    private val prefillEpoch = AtomicLong(0L)
-    private val streamEpoch = AtomicLong(0L)
-
-    @Volatile
-    private var activeStreamCancel: AtomicBoolean? = null
 
     private val inferenceExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(null, r, "sky-llama", 16L * 1024L * 1024L).apply { isDaemon = true }
     }
     private val inferenceDispatcher = inferenceExecutor.asCoroutineDispatcher()
 
-    fun isReplyModelLoaded(): Boolean = synchronized(handleLock) { loadedHandle != 0L }
+    fun isReplyModelLoaded(): Boolean = loadedHandle != 0L
 
-    /** Human readable backend + CPU feature line from ggml (safe to call before model load, N6+E3). */
+    /** Human readable backend + CPU feature line from ggml (useful for diagnostics). */
     fun systemInfoOrNull(): String? = if (isNativeLoaded) {
         try {
-            nativeSystemInfo().takeIf { it.isNotBlank() }
+            nativeSystemInfo()
         } catch (_: Throwable) {
             null
         }
@@ -146,11 +139,10 @@ object LlamaNativeBridge {
         null
     }
 
-    /** Active model runtime stats (threads / ctx / desc) if currently loaded (lock-guarded, N1+E1). */
+    /** Active model runtime stats (threads / ctx / desc) if currently loaded. */
     fun loadedModelInfoOrNull(): String? {
-        if (!isNativeLoaded) return null
-        val h = synchronized(handleLock) { loadedHandle }
-        if (h == 0L) return null
+        val h = loadedHandle
+        if (!isNativeLoaded || h == 0L) return null
         return try {
             nativeModelInfo(h).takeIf { it.isNotBlank() }
         } catch (_: Throwable) {
@@ -160,22 +152,30 @@ object LlamaNativeBridge {
 
     fun cancelGeneration() {
         cancelRequested.set(true)
-        activeStreamCancel?.set(true)
-        prefillEpoch.incrementAndGet()
-        val h = synchronized(handleLock) { loadedHandle }
-        if (isNativeLoaded && h != 0L) {
-            try {
-                nativeCancelCompletion(h)
-            } catch (_: Throwable) {
+        synchronized(handleLock) {
+            val h = loadedHandle
+            if (isNativeLoaded && h != 0L) {
+                try {
+                    nativeCancelCompletion(h)
+                } catch (_: Throwable) {
+                }
             }
         }
     }
 
-    /** Clears the native KV prefix cache off the caller's thread (E12: marks cancelRequested). */
+    /** Clears the native KV prefix cache off the caller's thread. */
     fun resetCache() {
-        cancelGeneration()
+        synchronized(handleLock) {
+            val h = loadedHandle
+            if (isNativeLoaded && h != 0L) {
+                try {
+                    nativeCancelCompletion(h)
+                } catch (_: Throwable) {
+                }
+            }
+        }
         inferenceExecutor.execute {
-            val h = synchronized(handleLock) { loadedHandle }
+            val h = loadedHandle
             if (isNativeLoaded && h != 0L) {
                 try {
                     nativeResetCache(h)
@@ -189,14 +189,6 @@ object LlamaNativeBridge {
     fun unloadModel() {
         cancelGeneration()
         inferenceExecutor.execute { unloadInternal() }
-    }
-
-    /** Suspends until any active generation stops and the model is completely unloaded (V2, V12). */
-    suspend fun awaitUnloadModel() {
-        cancelGeneration()
-        withContext(inferenceDispatcher) {
-            unloadInternal()
-        }
     }
 
     private fun unloadInternal() {
@@ -215,13 +207,12 @@ object LlamaNativeBridge {
         }
     }
 
-    /** PERF-S3: Report thermal warmth without cutting threads or reloading the model. */
     fun checkThermalStatus(context: Context): Pair<Boolean, String?> {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
             val status = pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
             if (status >= PowerManager.THERMAL_STATUS_MODERATE) {
-                return true to "Phone is warm; replies may slow down."
+                return true to "Thermal throttling active (status=$status): reduced threads & context window."
             }
         }
         return false to null
@@ -238,26 +229,24 @@ object LlamaNativeBridge {
         false
     }
 
-    private fun buildCacheKey(model: InstalledModelEntity, settings: SkySettingsState): String {
-        val requestedThreads = settings.llmThreads.coerceIn(0, 12)
-        val ctx = settings.llmContextSize.coerceIn(512, 16384)
-        return "${model.localFilePath}|$ctx|$requestedThreads|${settings.llmFlashAttn}|${settings.llmExperimentalGpu}"
-    }
-
     /** Returns null on success, otherwise a user-facing error. Runs on the inference thread. */
     private fun ensureLoaded(
         context: Context,
         model: InstalledModelEntity,
-        settings: SkySettingsState
+        settings: SkySettingsState,
+        throttled: Boolean
     ): String? {
-        // PERF-S3: Keep user-configured threads/context even when warm so the model never reloads.
-        val requestedThreads = settings.llmThreads.coerceIn(0, 12) // 0 = auto
-        val ctx = settings.llmContextSize.coerceIn(512, 16384)
-        val flash = settings.llmFlashAttn
-        val key = buildCacheKey(model, settings)
-        synchronized(handleLock) {
-            if (loadedHandle != 0L && loadedKey == key) return null
+        // 0 = Auto (native detects big/performance cores via sysfs)
+        val requestedThreads = when {
+            settings.llmThreads <= 0 -> if (throttled) 2 else 0
+            throttled -> maxOf(1, settings.llmThreads / 2)
+            else -> settings.llmThreads.coerceIn(1, 12)
         }
+        val ctx = (if (throttled) minOf(settings.llmContextSize, 2048) else settings.llmContextSize)
+            .coerceIn(512, 16384)
+        val flash = settings.llmFlashAttn
+        val key = "${model.localFilePath}|$ctx|$requestedThreads|$flash"
+        if (loadedHandle != 0L && loadedKey == key) return null
 
         unloadInternal()
 
@@ -275,10 +264,9 @@ object LlamaNativeBridge {
                 ". Build the app with the Android NDK + CMake installed (see README)."
         }
         try {
-            // N6+E3: Always pass nativeLibraryDir once even if systemInfoOrNull() ran earlier.
-            if (!backendDirInitialized) {
+            if (!backendInitialized) {
                 nativeInitBackend(context.applicationInfo.nativeLibraryDir)
-                backendDirInitialized = true
+                backendInitialized = true
             }
             val handle = nativeLoadModel(
                 model.localFilePath,
@@ -304,9 +292,8 @@ object LlamaNativeBridge {
 
     /**
      * Builds the role/content lists passed to native code (system + memories + history + prompt).
-     * PERF-S4: Drops history in 20-message blocks so KV prefix survives ~10 turns.
-     * PERF-B1: Keeps tool summaries as assistant messages and drops failed user+error pairs so old
-     *          commands do not fuse into the next user prompt.
+     * Consecutive same-role messages are merged and the conversation always starts on a user turn,
+     * because several chat templates (Gemma, Llama) require strict alternation.
      */
     internal fun buildMessages(
         systemPrompt: String,
@@ -334,12 +321,10 @@ object LlamaNativeBridge {
         }
 
         val turns = ArrayList<Pair<String, String>>()
-        val usable = history.map { if (it.role == "tool") it.copy(role = "assistant") else it }
-        val cleaned = usable.filterIndexed { i, m ->
-            val failed = m.role == "user" &&
-                usable.getOrNull(i + 1)?.content?.startsWith(ERROR_PREFIX) == true
-            !failed && (m.role == "user" || m.role == "assistant") &&
-                m.content.isNotBlank() && !m.content.startsWith(ERROR_PREFIX)
+        val cleaned = history.filter {
+            (it.role == "user" || it.role == "assistant") &&
+                it.content.isNotBlank() &&
+                !it.content.startsWith(ERROR_PREFIX)
         }
         val deduped = if (cleaned.lastOrNull()?.let {
                 it.role == "user" && it.content.trim() == userPrompt.trim()
@@ -349,9 +334,7 @@ object LlamaNativeBridge {
         } else {
             cleaned
         }
-        // PERF-S4: Move the window in blocks so the cached prefix survives about 10 turns.
-        val drop = ((deduped.size - 40 + 19).coerceAtLeast(0) / 20) * 20
-        for (m in deduped.drop(drop)) {
+        for (m in deduped.takeLast(40)) {
             val last = turns.lastOrNull()
             if (last != null && last.first == m.role) {
                 turns[turns.lastIndex] = m.role to (last.second + "\n" + m.content)
@@ -380,8 +363,8 @@ object LlamaNativeBridge {
     }
 
     /**
-     * Incrementally prefills a draft prompt while the user is still typing.
-     * PERF-S6: Never loads a model solely from typing.
+     * Incrementally prefills a draft prompt while the user is still typing so that tapping Send
+     * starts generation nearly instantly. Safe to cancel at any time via [cancelPrefill].
      */
     fun prefillPrompt(
         context: Context,
@@ -394,11 +377,12 @@ object LlamaNativeBridge {
     ) {
         if (!isNativeLoaded || !settings.promptPrefillWhileTyping) return
         if (isGenerating.get() || draftPrompt.trim().length < 3) return
-        if (!isReplyModelLoaded()) return
 
-        val myEpoch = prefillEpoch.incrementAndGet()
+        // Cancel any previous stale draft prefill before queuing the new one.
         cancelPrefillOnly()
 
+        val appContext = context.applicationContext
+        val (throttled, _) = checkThermalStatus(appContext)
         val (roles, contents) = buildMessages(
             systemPrompt = settings.systemPrompt,
             history = history,
@@ -407,45 +391,35 @@ object LlamaNativeBridge {
             memories = memories
         )
 
-        val notify: (Boolean) -> Unit = { busy ->
-            mainHandler.post { onStateChanged(busy) }
-        }
-
         inferenceExecutor.execute {
-            if (loadedHandle == 0L) return@execute // PERF-S6: never load a model from typing
-            if (myEpoch != prefillEpoch.get() || isGenerating.get() || !settings.promptPrefillWhileTyping) {
-                return@execute
-            }
-            val handle = synchronized(handleLock) { loadedHandle }
-            if (handle == 0L) return@execute
-            notify(true)
+            if (isGenerating.get() || !settings.promptPrefillWhileTyping) return@execute
+            onStateChanged(true)
             try {
-                val rc = nativePrefill(handle, roles, contents)
-                if (rc < 0) {
-                    Log.w(TAG, "draft prefill failed rc=$rc: ${nativeLastError()}")
-                }
+                val loadError = ensureLoaded(appContext, model, settings, throttled)
+                if (loadError != null) return@execute
+                val handle = loadedHandle
+                if (handle == 0L || isGenerating.get()) return@execute
+                nativePrefill(handle, roles, contents)
             } catch (t: Throwable) {
                 Log.w(TAG, "draft prefill skipped: ${t.message}")
             } finally {
-                notify(false)
+                onStateChanged(false)
             }
         }
     }
 
     fun cancelPrefillOnly() {
-        prefillEpoch.incrementAndGet()
         if (isGenerating.get()) return
-        val h = synchronized(handleLock) { loadedHandle }
-        if (isNativeLoaded && h != 0L) {
-            try {
-                nativeCancelCompletion(h)
-            } catch (_: Throwable) {
+        synchronized(handleLock) {
+            val h = loadedHandle
+            if (isNativeLoaded && h != 0L) {
+                try {
+                    nativeCancelCompletion(h)
+                } catch (_: Throwable) {
+                }
             }
         }
     }
-
-    private fun safeFloat(v: Float, min: Float, max: Float, default: Float): Float =
-        if (v.isFinite()) v.coerceIn(min, max) else default
 
     fun streamCompletion(
         context: Context,
@@ -458,197 +432,155 @@ object LlamaNativeBridge {
     ): Flow<ReplyStreamChunk> = channelFlow {
         val out: SendChannel<ReplyStreamChunk> = this
         val appContext = context.applicationContext
-        val myStreamId = streamEpoch.incrementAndGet()
-        val myCancel = AtomicBoolean(false)
-        activeStreamCancel?.set(true)
         cancelRequested.set(false)
-        activeStreamCancel = myCancel
         isGenerating.set(true)
 
         // Cancel any in-flight draft prefill immediately so generation acquires the lock right away.
-        prefillEpoch.incrementAndGet()
-        val prefillHandle = synchronized(handleLock) { loadedHandle }
-        if (isNativeLoaded && prefillHandle != 0L) {
-            try {
-                nativeCancelCompletion(prefillHandle)
-            } catch (_: Throwable) {
+        synchronized(handleLock) {
+            val h = loadedHandle
+            if (isNativeLoaded && h != 0L) {
+                try {
+                    nativeCancelCompletion(h)
+                } catch (_: Throwable) {
+                }
             }
         }
 
-        val (_, thermalMsg) = checkThermalStatus(appContext)
-        val expectedKey = buildCacheKey(model, settings)
-        val alreadyLoaded = synchronized(handleLock) {
-            loadedHandle != 0L && loadedKey == expectedKey
+        val (throttled, thermalMsg) = checkThermalStatus(appContext)
+        val alreadyLoaded = loadedHandle != 0L && loadedModelPath == model.localFilePath
+        if (!alreadyLoaded) {
+            send(
+                ReplyStreamChunk(
+                    tokenDelta = "",
+                    accumulatedContent = "",
+                    accumulatedThinkContent = null,
+                    tokensPerSec = 0f,
+                    isWarmingUp = true,
+                    thermalWarning = thermalMsg
+                )
+            )
         }
 
+        val (roles, contents) = buildMessages(
+            systemPrompt = settings.systemPrompt,
+            history = history,
+            userPrompt = userPrompt,
+            screenContextSnippet = screenContextSnippet,
+            memories = memories
+        )
+
         val raw = StringBuilder()
-        var lastVisibleLen = 0
+        val deltaBuf = StringBuilder()
         var tokenCount = 0
         var firstTokenNs = 0L
         var lastEmitNs = 0L
         var errorText: String? = null
-        // PERF-S8: Emit ~8 updates per second so Compose never stalls decode.
-        val emitIntervalNs = 125_000_000L
+        val emitIntervalNs = 33_000_000L // ~30 Hz UI updates to prevent layout overhead slowing decode
 
-        val worker = try {
-            if (!alreadyLoaded) {
-                send(
-                    ReplyStreamChunk(
-                        tokenDelta = "",
-                        accumulatedContent = "",
-                        accumulatedThinkContent = null,
-                        tokensPerSec = 0f,
-                        isWarmingUp = true,
-                        thermalWarning = thermalMsg
-                    )
-                )
+        val worker = launch(inferenceDispatcher) {
+            val loadError = ensureLoaded(appContext, model, settings, throttled)
+            if (loadError != null) {
+                errorText = loadError
+                return@launch
+            }
+            val handle = loadedHandle
+            if (handle == 0L) {
+                errorText = "The model is not loaded."
+                return@launch
             }
 
-            val (roles, contents) = buildMessages(
-                systemPrompt = settings.systemPrompt,
-                history = history,
-                userPrompt = userPrompt,
-                screenContextSnippet = screenContextSnippet,
-                memories = memories
-            )
+            val callback = object : LlamaTokenCallback {
+                override fun onToken(bytes: ByteArray): Boolean {
+                    if (cancelRequested.get()) return false
+                    val piece = String(bytes, Charsets.UTF_8)
+                    raw.append(piece)
+                    deltaBuf.append(piece)
+                    tokenCount++
+                    val now = System.nanoTime()
+                    if (firstTokenNs == 0L) firstTokenNs = now
 
-            launch(inferenceDispatcher) {
-                // E11: Honor cancellation before expensive model load / generate.
-                if (myCancel.get() || cancelRequested.get() || myStreamId != streamEpoch.get()) {
-                    return@launch
-                }
-                val loadError = ensureLoaded(appContext, model, settings)
-                if (loadError != null) {
-                    errorText = loadError
-                    return@launch
-                }
-                if (myCancel.get() || cancelRequested.get() || myStreamId != streamEpoch.get()) {
-                    return@launch
-                }
-                val handle = synchronized(handleLock) { loadedHandle }
-                if (handle == 0L) {
-                    errorText = "The model is not loaded."
-                    return@launch
-                }
-
-                val callback = object : LlamaTokenCallback {
-                    override fun onToken(bytes: ByteArray): Boolean {
-                        if (myCancel.get() || cancelRequested.get()) return false
-                        val piece = String(bytes, Charsets.UTF_8)
-                        raw.append(piece)
-                        tokenCount++
-                        val now = System.nanoTime()
-                        if (firstTokenNs == 0L) firstTokenNs = now
-
-                        if (tokenCount == 1 || (now - lastEmitNs) >= emitIntervalNs) {
-                            lastEmitNs = now
-                            val seconds = ((now - firstTokenNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-                            val tps = if (tokenCount > 1) ((tokenCount - 1) / seconds).toFloat() else 0f
-                            val (visible, think) = splitThinkBlocks(raw.toString())
-                            // E13 + VA1: Only emit new VISIBLE text in tokenDelta (never partial <think> tags).
-                            val safeVisibleEnd = trimPartialOpenThinkPrefix(visible)
-                            val safeDelta = if (safeVisibleEnd > lastVisibleLen) {
-                                visible.substring(lastVisibleLen, safeVisibleEnd).also {
-                                    lastVisibleLen = safeVisibleEnd
-                                }
-                            } else {
-                                ""
-                            }
-                            return out.trySendBlocking(
-                                ReplyStreamChunk(
-                                    tokenDelta = safeDelta,
-                                    accumulatedContent = visible,
-                                    accumulatedThinkContent = think,
-                                    tokensPerSec = tps,
-                                    isWarmingUp = false,
-                                    isFinished = false,
-                                    thermalWarning = thermalMsg
-                                )
-                            ).isSuccess
-                        }
-                        return true
+                    // Always emit the first token immediately, then batch updates at ~30 Hz.
+                    if (tokenCount == 1 || (now - lastEmitNs) >= emitIntervalNs) {
+                        lastEmitNs = now
+                        val seconds = ((now - firstTokenNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+                        val tps = if (tokenCount > 1) ((tokenCount - 1) / seconds).toFloat() else 0f
+                        val (visible, think) = splitThinkBlocks(raw.toString())
+                        val delta = deltaBuf.toString()
+                        deltaBuf.setLength(0)
+                        return out.trySendBlocking(
+                            ReplyStreamChunk(
+                                tokenDelta = delta,
+                                accumulatedContent = visible,
+                                accumulatedThinkContent = think,
+                                tokensPerSec = tps,
+                                isWarmingUp = false,
+                                isFinished = false,
+                                thermalWarning = thermalMsg
+                            )
+                        ).isSuccess
                     }
+                    return true
                 }
+            }
 
-                val rc = try {
-                    nativeGenerate(
-                        handle,
-                        roles,
-                        contents,
-                        settings.llmMaxTokens.coerceIn(16, 4096),
-                        safeFloat(settings.llmTemperature, 0f, 2f, 0.7f),
-                        safeFloat(settings.llmTopP, 0.05f, 1f, 0.9f),
-                        settings.llmTopK.coerceIn(0, 200),
-                        safeFloat(settings.llmMinP, 0f, 1f, 0.05f),
-                        safeFloat(settings.llmRepeatPenalty, 1f, 2f, 1.1f),
-                        -1,
-                        callback
-                    )
-                } catch (t: Throwable) {
-                    Log.e(TAG, "nativeGenerate crashed", t)
-                    -99
-                }
-                if (rc < 0 && !myCancel.get() && !cancelRequested.get()) {
-                    errorText = nativeLastError().ifBlank { "Generation failed (code $rc)." }
-                }
+            val rc = try {
+                nativeGenerate(
+                    handle,
+                    roles,
+                    contents,
+                    settings.llmMaxTokens.coerceIn(16, 4096),
+                    settings.llmTemperature.coerceIn(0f, 2f),
+                    settings.llmTopP.coerceIn(0.05f, 1f),
+                    settings.llmTopK.coerceIn(0, 200),
+                    settings.llmMinP.coerceIn(0f, 1f),
+                    settings.llmRepeatPenalty.coerceIn(1f, 2f),
+                    -1,
+                    callback
+                )
+            } catch (t: Throwable) {
+                Log.e(TAG, "nativeGenerate crashed", t)
+                -99
             }
-        } catch (t: Throwable) {
-            if (activeStreamCancel === myCancel) {
-                activeStreamCancel = null
-                isGenerating.set(false)
+            if (rc < 0 && !cancelRequested.get()) {
+                errorText = nativeLastError().ifBlank { "Generation failed (code $rc)." }
             }
-            throw t
         }
 
         try {
             worker.join()
         } finally {
-            // E4 + VC2: Always wait for worker unwind under NonCancellable before clearing isGenerating.
-            withContext(NonCancellable) {
-                if (worker.isActive) {
-                    myCancel.set(true)
-                    cancelRequested.set(true)
-                    val h = synchronized(handleLock) { loadedHandle }
-                    if (isNativeLoaded && h != 0L) {
-                        try {
-                            nativeCancelCompletion(h)
-                        } catch (_: Throwable) {
-                        }
-                    }
-                    worker.cancel()
-                    worker.join()
-                }
-                if (activeStreamCancel === myCancel) {
-                    activeStreamCancel = null
-                    isGenerating.set(false)
-                }
+            if (worker.isActive) {
+                cancelGeneration()
+                worker.cancel()
             }
+            isGenerating.set(false)
+        }
+
+        val failure = errorText
+        if (failure != null && raw.isEmpty()) {
+            send(
+                ReplyStreamChunk(
+                    tokenDelta = "",
+                    accumulatedContent = "$ERROR_PREFIX run the model.\n\n$failure",
+                    accumulatedThinkContent = null,
+                    tokensPerSec = 0f,
+                    isWarmingUp = false,
+                    isFinished = true,
+                    thermalWarning = thermalMsg
+                )
+            )
+            return@channelFlow
         }
 
         val seconds = if (firstTokenNs == 0L) 0.0 else
             ((System.nanoTime() - firstTokenNs) / 1_000_000_000.0).coerceAtLeast(0.05)
         val finalTps = if (tokenCount > 1 && seconds > 0.0) ((tokenCount - 1) / seconds).toFloat() else 0f
         val (finalVisible, finalThink) = splitThinkBlocks(raw.toString())
-        val failure = errorText
-
-        // E5: Never hide mid-generation errors when raw is non-empty.
-        val finalContent = when {
-            failure != null && finalVisible.isBlank() ->
-                "$ERROR_PREFIX run the model.\n\n$failure"
-            failure != null ->
-                "$finalVisible\n\n$ERROR_PREFIX finish generating.\n\n$failure"
-            else -> finalVisible
-        }
-        val finalDelta = if (finalVisible.length > lastVisibleLen && failure == null) {
-            finalVisible.substring(lastVisibleLen)
-        } else {
-            ""
-        }
-
+        val finalDelta = deltaBuf.toString()
         send(
             ReplyStreamChunk(
                 tokenDelta = finalDelta,
-                accumulatedContent = finalContent,
+                accumulatedContent = finalVisible,
                 accumulatedThinkContent = finalThink,
                 tokensPerSec = finalTps,
                 isWarmingUp = false,
@@ -658,45 +590,18 @@ object LlamaNativeBridge {
         )
     }
 
-    /** E2 + E13: Extracts all `<think>...</think>` blocks safely without out-of-bounds crashes. */
     fun splitThinkBlocks(rawText: String): Pair<String, String?> {
-        if (!rawText.contains("<think>")) return rawText to null
-        val visible = StringBuilder()
-        val thoughts = StringBuilder()
-        var pos = 0
-        while (pos < rawText.length) {
-            val openIdx = rawText.indexOf("<think>", startIndex = pos)
-            if (openIdx == -1) {
-                visible.append(rawText.substring(pos))
-                break
-            }
-            visible.append(rawText.substring(pos, openIdx))
-            val contentStart = openIdx + 7
-            val closeIdx = rawText.indexOf("</think>", startIndex = contentStart)
-            if (closeIdx == -1) {
-                if (thoughts.isNotEmpty()) thoughts.append("\n\n")
-                thoughts.append(rawText.substring(contentStart).trim())
-                break
-            }
-            val block = rawText.substring(contentStart, closeIdx).trim()
-            if (block.isNotEmpty()) {
-                if (thoughts.isNotEmpty()) thoughts.append("\n\n")
-                thoughts.append(block)
-            }
-            pos = closeIdx + 8
+        val openIdx = rawText.indexOf("<think>")
+        if (openIdx == -1) return rawText to null
+        val closeIdx = rawText.indexOf("</think>")
+        return if (closeIdx == -1) {
+            val think = rawText.substring(openIdx + 7).trim()
+            val before = rawText.substring(0, openIdx).trim()
+            before to think
+        } else {
+            val think = rawText.substring(openIdx + 7, closeIdx).trim()
+            val visible = (rawText.substring(0, openIdx) + rawText.substring(closeIdx + 8)).trim()
+            visible to think
         }
-        return visible.toString().trim() to thoughts.toString().takeIf { it.isNotEmpty() }
-    }
-
-    /** Returns the index up to which [visible] cannot end with a partial `<think>` opening tag. */
-    private fun trimPartialOpenThinkPrefix(visible: String): Int {
-        val openTag = "<think>"
-        val maxCheck = minOf(openTag.length - 1, visible.length)
-        for (len in maxCheck downTo 1) {
-            if (visible.endsWith(openTag.substring(0, len))) {
-                return visible.length - len
-            }
-        }
-        return visible.length
     }
 }

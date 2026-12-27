@@ -3,7 +3,6 @@ package com.example.tools
 import com.example.data.local.ToolRiskTier
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.Locale
 
 data class SkyToolParam(
     val name: String,
@@ -81,7 +80,7 @@ sealed class RouteAction {
 }
 
 /**
- * 24 single-purpose device tools designed per Cactus Compute's Needle 3 tool-design guide:
+ * 21 single-purpose device tools designed per Cactus Compute's Needle 3 tool-design guide:
  *  - One tool per action
  *  - Natural spoken names & enum values
  *  - Explicit format patterns in parameter descriptions
@@ -273,7 +272,7 @@ object SkyToolCatalog {
             isReversible = false,
             triggerKeywords = listOf("pause music", "resume music", "next song", "next track", "previous track", "play music"),
             parameters = listOf(
-                SkyToolParam("action", "string", "Media command", enumValues = listOf("play", "pause", "play_pause", "next", "previous"))
+                SkyToolParam("action", "string", "Media command", enumValues = listOf("play_pause", "next", "previous"))
             )
         ),
         SkyToolDefinition(
@@ -378,26 +377,13 @@ object SkyToolCatalog {
         )
     )
 
-    private val LOCKSCREEN_SENSITIVE_TIER1_TOOLS = setOf(
-        "remember_fact",
-        "recall_memory",
-        "forget_memory"
-    )
-
-    private val STOP_WORDS = setOf(
-        "with", "from", "that", "this", "into", "your", "when", "then", "have", "list", "show"
-    )
-
-    private val WORD_SPLIT_RE = Regex("[^a-z0-9]+")
-
     fun byName(name: String): SkyToolDefinition? =
         BuiltInTools.find { it.name.equals(name, ignoreCase = true) }
 
     fun toAllToolsJsonString(disabledTools: Set<String> = emptySet()): String {
-        val disabledLower = disabledTools.map { it.lowercase(Locale.ROOT) }.toSet()
         val arr = JSONArray()
         for (tool in BuiltInTools) {
-            if (tool.name.lowercase(Locale.ROOT) !in disabledLower) {
+            if (tool.name !in disabledTools) {
                 arr.put(tool.toCompactSchemaJson())
             }
         }
@@ -405,34 +391,26 @@ object SkyToolCatalog {
     }
 
     /**
-     * Contrastive Top-5 Tool Retrieval (T15, T17):
-     * Uses case-insensitive disabledTools, word-boundary keyword matching, and cleaned
-     * non-stopword description tokens.
+     * Contrastive Top-5 Tool Retrieval:
+     * When > 5 tools are registered, scores all enabled tools against the user prompt
+     * and returns the top 5 matching schemas for Needle's grammar-constrained context.
      */
     fun retrieveTop5ToolsForQuery(
         query: String,
         disabledTools: Set<String> = emptySet()
     ): List<SkyToolDefinition> {
-        val disabledLower = disabledTools.map { it.lowercase(Locale.ROOT) }.toSet()
-        val enabled = BuiltInTools.filter { it.name.lowercase(Locale.ROOT) !in disabledLower }
+        val enabled = BuiltInTools.filter { it.name !in disabledTools }
         if (enabled.size <= 5) return enabled
-        val lower = query.lowercase(Locale.ROOT)
-        val queryWords = lower.split(WORD_SPLIT_RE).filter { it.isNotBlank() }.toSet()
+        val lower = query.lowercase()
         return enabled
             .map { tool ->
                 var score = 0
                 for (kw in tool.triggerKeywords) {
-                    val kwLower = kw.lowercase(Locale.ROOT)
-                    val matched = if (kwLower.contains(' ') || kwLower.contains('-')) {
-                        lower.contains(kwLower)
-                    } else {
-                        kwLower in queryWords
-                    }
-                    if (matched) score += 10
+                    if (lower.contains(kw)) score += 10
                 }
                 if (lower.contains(tool.name.replace("_", " "))) score += 8
-                for (word in tool.description.lowercase(Locale.ROOT).split(WORD_SPLIT_RE)) {
-                    if (word.length > 3 && word !in STOP_WORDS && word in queryWords) score += 1
+                for (word in tool.description.lowercase().split(" ")) {
+                    if (word.length > 3 && lower.contains(word)) score += 1
                 }
                 tool to score
             }
@@ -443,11 +421,14 @@ object SkyToolCatalog {
 
     /**
      * Evaluates risk-tiered routing for a candidate tool call:
-     *  - Untrusted screen-context queries always disable tools.
-     *  - T5: NaN confidence always fails closed (`!(conf >= threshold)`).
-     *  - T15: Case-insensitive `disabledTools` and `instantTier2Tools` checks.
-     *  - T19: Verifies required parameters are present and non-blank.
-     *  - X1: Blocks personal memory tools on a locked screen.
+     *  - If [isScreenContextQuery] is true ("Ask about this screen" via onHandleAssist),
+     *    untrusted screen text MUST NEVER steer tool calls -> always returns
+     *    [RouteAction.RouteToReplyModel] with `toolsDisabledForScreenContext = true`.
+     *  - Tier 1: executes immediately at confidence >= 0.70, or >= 0.45 when an unambiguous
+     *    trigger keyword matches.
+     *  - Tier 2 (`send_sms`, `place_call`): requires confidence >= 0.85. Requires unlock
+     *    if [isDeviceLocked] is true. Shows 3-second cancelable countdown unless overridden
+     *    in [instantTier2Tools].
      */
     fun evaluateToolRouteDecision(
         candidateCall: ParsedToolCall?,
@@ -470,58 +451,40 @@ object SkyToolCatalog {
         val toolDef = byName(candidateCall.toolName)
             ?: return RouteAction.RouteToReplyModel(reason = "Unknown tool: ${candidateCall.toolName}")
 
-        val disabledLower = disabledTools.map { it.lowercase(Locale.ROOT) }.toSet()
-        val instantLower = instantTier2Tools.map { it.lowercase(Locale.ROOT) }.toSet()
-        if (toolDef.name.lowercase(Locale.ROOT) in disabledLower) {
+        if (toolDef.name in disabledTools) {
             return RouteAction.RouteToReplyModel(reason = "Tool ${toolDef.name} is disabled in settings")
         }
 
-        // T19: Reject tool calls missing required parameters.
-        val missingRequired = toolDef.parameters.firstOrNull { param ->
-            param.required && candidateCall.arguments[param.name].isNullOrBlank()
-        }
-        if (missingRequired != null) {
-            return RouteAction.RouteToReplyModel(
-                reason = "Missing required parameter '${missingRequired.name}' for ${toolDef.name}"
-            )
-        }
-
-        val normalizedCall = candidateCall.copy(toolName = toolDef.name)
-
         return when (toolDef.riskTier) {
             ToolRiskTier.TIER_1 -> {
-                val threshold = if (normalizedCall.matchedTriggerKeyword) {
+                val threshold = if (candidateCall.matchedTriggerKeyword) {
                     TIER1_TRIGGER_FLOOR
                 } else {
                     TIER1_CONFIDENCE_THRESHOLD
                 }
-                if (!(normalizedCall.confidence >= threshold)) {
-                    return RouteAction.RouteToReplyModel(
-                        reason = "Tier 1 confidence ${normalizedCall.confidence} below $threshold"
+                if (candidateCall.confidence >= threshold) {
+                    RouteAction.ExecuteImmediately(candidateCall, toolDef)
+                } else {
+                    RouteAction.RouteToReplyModel(
+                        reason = "Tier 1 confidence ${candidateCall.confidence} below $threshold"
                     )
                 }
-                // X1: Personal memory read/write/delete requires device unlock.
-                if (isDeviceLocked && toolDef.name in LOCKSCREEN_SENSITIVE_TIER1_TOOLS) {
-                    return RouteAction.RequireUnlockForTier2(normalizedCall, toolDef)
-                }
-                RouteAction.ExecuteImmediately(normalizedCall, toolDef)
             }
 
             ToolRiskTier.TIER_2 -> {
-                // T5: Negated >= rejects Float.NaN safely.
-                if (!(normalizedCall.confidence >= TIER2_CONFIDENCE_THRESHOLD)) {
+                if (candidateCall.confidence < TIER2_CONFIDENCE_THRESHOLD) {
                     return RouteAction.RouteToReplyModel(
-                        reason = "Tier 2 confidence ${normalizedCall.confidence} below $TIER2_CONFIDENCE_THRESHOLD"
+                        reason = "Tier 2 confidence ${candidateCall.confidence} below $TIER2_CONFIDENCE_THRESHOLD"
                     )
                 }
                 if (isDeviceLocked) {
-                    return RouteAction.RequireUnlockForTier2(normalizedCall, toolDef)
+                    return RouteAction.RequireUnlockForTier2(candidateCall, toolDef)
                 }
-                if (toolDef.name.lowercase(Locale.ROOT) in instantLower) {
-                    RouteAction.ExecuteImmediately(normalizedCall, toolDef)
+                if (toolDef.name in instantTier2Tools) {
+                    RouteAction.ExecuteImmediately(candidateCall, toolDef)
                 } else {
                     RouteAction.StartTier2Countdown(
-                        call = normalizedCall,
+                        call = candidateCall,
                         tool = toolDef,
                         countdownSeconds = 3
                     )

@@ -23,19 +23,14 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -52,13 +47,10 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,11 +77,7 @@ import com.example.ui.components.SkyEmblem
 import com.example.ui.theme.SkyTheme
 import com.example.ui.theme.SkyThemeMode
 import com.example.ui.theme.SkyThemePreset
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import java.util.Locale
-import kotlin.math.roundToInt
 
 @Composable
 fun GuidedSetupWizardScreen(
@@ -101,9 +89,8 @@ fun GuidedSetupWizardScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val spec = SkyTheme.spec
 
-    var refreshTrigger by rememberSaveable { mutableIntStateOf(0) }
-    // S17: Track repeated runtime requests so permanently denied permissions open App Settings.
-    var runtimePromptCount by rememberSaveable { mutableIntStateOf(0) }
+    var refreshTrigger by remember { mutableIntStateOf(0) }
+    var guidedSequenceStep by remember { mutableIntStateOf(0) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -115,23 +102,28 @@ fun GuidedSetupWizardScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // S22: Only request runtime permissions that Sky actually uses and displays.
     val runtimePermissions = remember {
-        arrayOf(
-            Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.READ_CONTACTS,
-            Manifest.permission.CALL_PHONE,
-            Manifest.permission.SEND_SMS,
-            Manifest.permission.READ_CALENDAR,
-            Manifest.permission.WRITE_CALENDAR
-        )
+        buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            add(Manifest.permission.READ_CONTACTS)
+            add(Manifest.permission.CALL_PHONE)
+            add(Manifest.permission.SEND_SMS)
+            add(Manifest.permission.READ_CALENDAR)
+            add(Manifest.permission.WRITE_CALENDAR)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+        }.toTypedArray()
     }
 
     val permLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        runtimePromptCount++
         refreshTrigger++
+        guidedSequenceStep = 1
     }
 
     val hasMic = remember(refreshTrigger) { isPermGranted(context, Manifest.permission.RECORD_AUDIO) }
@@ -144,7 +136,6 @@ fun GuidedSetupWizardScreen(
         isPermGranted(context, Manifest.permission.READ_CALENDAR) &&
             isPermGranted(context, Manifest.permission.WRITE_CALENDAR)
     }
-    val hasRuntimeAll = hasMic && hasContacts && hasPhoneSms && hasCalendar
     val hasDndPolicy = remember(refreshTrigger) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         nm?.isNotificationPolicyAccessGranted == true
@@ -161,23 +152,6 @@ fun GuidedSetupWizardScreen(
         SkyAppViewModel.isAssistantRoleHeld(context)
     }
 
-    val allStepsDone = hasRuntimeAll && hasDndPolicy && hasWriteSettings &&
-        hasBatteryExemption && hasAccessibility && hasAssistantRole
-    val completedCount = listOf(
-        hasRuntimeAll, hasDndPolicy, hasWriteSettings,
-        hasBatteryExemption, hasAccessibility, hasAssistantRole
-    ).count { it }
-    val nextActionLabel = when {
-        allStepsDone -> "Finish Setup"
-        !hasRuntimeAll && runtimePromptCount >= 2 -> "Open App Settings for Permissions (${completedCount}/6)"
-        !hasRuntimeAll -> "Grant Runtime Permissions (${completedCount}/6)"
-        !hasDndPolicy -> "Allow Do Not Disturb (${completedCount}/6)"
-        !hasWriteSettings -> "Allow Modify Settings (${completedCount}/6)"
-        !hasBatteryExemption -> "Allow Battery Exemption (${completedCount}/6)"
-        !hasAccessibility -> "Enable Accessibility (${completedCount}/6)"
-        else -> "Choose Default Assistant (${completedCount}/6)"
-    }
-
     BackHandler { onBack() }
 
     Column(
@@ -186,8 +160,8 @@ fun GuidedSetupWizardScreen(
             .background(spec.bg)
             .windowInsetsPadding(WindowInsets.statusBars)
             .windowInsetsPadding(WindowInsets.navigationBars)
-            .imePadding() // VA2
     ) {
+        // Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -230,6 +204,7 @@ fun GuidedSetupWizardScreen(
             contentPadding = PaddingValues(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Primary Guided Sequence Action Card
             item {
                 NeuSurface(
                     depth = 2,
@@ -259,14 +234,7 @@ fun GuidedSetupWizardScreen(
                             cornerRadiusDp = 24.dp,
                             onClick = {
                                 when {
-                                    !hasRuntimeAll && runtimePromptCount >= 2 -> {
-                                        safeStartSettings(
-                                            context,
-                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                            Uri.parse("package:${context.packageName}")
-                                        )
-                                    }
-                                    !hasRuntimeAll -> {
+                                    !hasMic || !hasContacts || !hasPhoneSms || !hasCalendar -> {
                                         permLauncher.launch(runtimePermissions)
                                     }
                                     !hasDndPolicy -> {
@@ -303,7 +271,11 @@ fun GuidedSetupWizardScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = nextActionLabel,
+                                text = if (hasMic && hasAssistantRole) {
+                                    "Finish Setup"
+                                } else {
+                                    "Start / Continue Setup (Step ${guidedSequenceStep + 1})"
+                                },
                                 style = MaterialTheme.typography.labelLarge,
                                 color = spec.onAccentText,
                                 maxLines = 1,
@@ -315,23 +287,14 @@ fun GuidedSetupWizardScreen(
                 }
             }
 
+            // Checklist Items
             item {
                 SetupChecklistRow(
                     title = "1. Microphone, Contacts, Phone, SMS & Calendar",
                     subtitle = "Required for speech input and direct call, SMS, and calendar tasks.",
-                    isGranted = hasRuntimeAll,
-                    actionLabel = if (!hasRuntimeAll && runtimePromptCount >= 2) "App Info" else "Grant Runtime",
-                    onClick = {
-                        if (!hasRuntimeAll && runtimePromptCount >= 2) {
-                            safeStartSettings(
-                                context,
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.parse("package:${context.packageName}")
-                            )
-                        } else {
-                            permLauncher.launch(runtimePermissions)
-                        }
-                    }
+                    isGranted = hasMic && hasContacts && hasPhoneSms && hasCalendar,
+                    actionLabel = "Grant Runtime",
+                    onClick = { permLauncher.launch(runtimePermissions) }
                 )
             }
 
@@ -531,48 +494,9 @@ fun SettingsScreen(
         activeTrackColor = spec.accentFill,
         inactiveTrackColor = spec.lo
     )
-    // S24: Saveable section expansions.
-    var showAdvanced by rememberSaveable { mutableStateOf(false) }
-    var showTasksConfig by rememberSaveable { mutableStateOf(false) }
+    var showAdvanced by remember { mutableStateOf(false) }
+    var showTasksConfig by remember { mutableStateOf(false) }
     var confirmWipe by remember { mutableStateOf(false) }
-
-    // S15 + S20: Load native runtime diagnostics asynchronously on Dispatchers.IO.
-    var sysInfo by remember { mutableStateOf<String?>(null) }
-    var modelInfo by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(showAdvanced, installedModels) {
-        if (showAdvanced) {
-            val (s, m) = withContext(Dispatchers.IO) {
-                val rawSys = LlamaNativeBridge.systemInfoOrNull()
-                val rawModel = LlamaNativeBridge.loadedModelInfoOrNull()
-                    ?.split('\t')
-                    ?.filter { it.isNotBlank() }
-                    ?.joinToString(" · ")
-                rawSys to rawModel
-            }
-            sysInfo = s
-            modelInfo = m
-        } else {
-            // S18: Disarm wipe confirmation whenever Advanced section collapses.
-            confirmWipe = false
-        }
-    }
-
-    // S18: Auto-reset confirmWipe after 5 seconds.
-    LaunchedEffect(confirmWipe) {
-        if (confirmWipe) {
-            delay(5000L)
-            confirmWipe = false
-        }
-    }
-
-    // S23: Local slider draft values persisted on onValueChangeFinished (with clean rounding).
-    var vadDraft by remember(settings.vadSilenceMs) { mutableFloatStateOf(settings.vadSilenceMs.coerceIn(550, 1100).toFloat()) }
-    var threadsDraft by remember(settings.llmThreads) { mutableFloatStateOf(settings.llmThreads.coerceIn(0, 12).toFloat()) }
-    var maxTokensDraft by remember(settings.llmMaxTokens) { mutableFloatStateOf(settings.llmMaxTokens.coerceIn(128, 2048).toFloat()) }
-    var tempDraft by remember(settings.llmTemperature) { mutableFloatStateOf(settings.llmTemperature.coerceIn(0.0f, 1.5f)) }
-    var topPDraft by remember(settings.llmTopP) { mutableFloatStateOf(settings.llmTopP.coerceIn(0.1f, 1.0f)) }
-    var repeatPenaltyDraft by remember(settings.llmRepeatPenalty) { mutableFloatStateOf(settings.llmRepeatPenalty.coerceIn(1.0f, 1.4f)) }
 
     BackHandler { onNavigateBackToChat() }
 
@@ -582,8 +506,8 @@ fun SettingsScreen(
             .background(spec.bg)
             .windowInsetsPadding(WindowInsets.statusBars)
             .windowInsetsPadding(WindowInsets.navigationBars)
-            .imePadding() // VA2
     ) {
+        // Top Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -637,8 +561,8 @@ fun SettingsScreen(
             contentPadding = PaddingValues(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Group 1: Appearance
-            item(key = "grp_appearance") {
+            // Group 1: Appearance (Sky Light / Sky Dark / System)
+            item {
                 NeuSurface(
                     depth = 1,
                     shape = RoundedCornerShape(24.dp),
@@ -655,6 +579,7 @@ fun SettingsScreen(
                             color = spec.primaryText
                         )
 
+                        // Light / Dark / System Mode
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -684,6 +609,7 @@ fun SettingsScreen(
                             }
                         }
 
+                        // Theme Preset Switcher (Sky v1 default + ThemeSpec presets)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -717,7 +643,7 @@ fun SettingsScreen(
             }
 
             // Group 2: Chat Intelligence & Persistent Memory
-            item(key = "grp_chat_memory") {
+            item {
                 NeuSurface(
                     depth = 1,
                     shape = RoundedCornerShape(24.dp),
@@ -746,7 +672,7 @@ fun SettingsScreen(
                                     color = spec.primaryText
                                 )
                                 Text(
-                                    text = "Optional: warms KV cache as you type (off by default to reduce CPU contention)",
+                                    text = "Warms KV cache as you type for faster first token",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = spec.mutedText
                                 )
@@ -832,8 +758,8 @@ fun SettingsScreen(
                 }
             }
 
-            // Group 3: Voice & Assistant
-            item(key = "grp_voice") {
+            // Group 3: Voice & Assistant (Model Slots, Siri Glow vs Siri Orb, VAD Endpoint, TTS)
+            item {
                 NeuSurface(
                     depth = 1,
                     shape = RoundedCornerShape(24.dp),
@@ -850,6 +776,7 @@ fun SettingsScreen(
                             color = spec.primaryText
                         )
 
+                        // Siri Wake Animation Style Picker
                         SiriWakeStyle.entries.forEach { style ->
                             val selected = settings.siriWakeStyle == style
                             NeuSurface(
@@ -877,6 +804,7 @@ fun SettingsScreen(
                             }
                         }
 
+                        // Active Model per Role Slot (stacked layout prevents overlap on narrow screens)
                         ModelRoleSlot.entries.forEach { slot ->
                             val active = installedModels.firstOrNull {
                                 it.roleSlot == slot.id && it.isActiveDefault
@@ -933,30 +861,24 @@ fun SettingsScreen(
                             }
                         }
 
-                        // S16 + S23: Honest note about Android SpeechRecognizer endpointing + smooth drag commit.
+                        // VAD Endpointing Slider (550–1100 ms)
                         Column {
                             Text(
-                                text = "PCM VAD Silence Endpoint: ${vadDraft.roundToInt()} ms",
+                                text = "VAD Silence Endpoint: ${settings.vadSilenceMs} ms",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = spec.primaryText
                             )
-                            Text(
-                                text = "Reserved for direct PCM capture (Android SpeechRecognizer uses system endpointing).",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = spec.mutedText
-                            )
                             Slider(
-                                value = vadDraft,
-                                onValueChange = { vadDraft = it },
-                                onValueChangeFinished = {
-                                    val snapped = vadDraft.roundToInt().coerceIn(550, 1100)
-                                    onUpdateSettings { it.copy(vadSilenceMs = snapped) }
+                                value = settings.vadSilenceMs.toFloat(),
+                                onValueChange = { v ->
+                                    onUpdateSettings { it.copy(vadSilenceMs = v.toInt()) }
                                 },
                                 valueRange = 550f..1100f,
                                 colors = sliderColors
                             )
                         }
 
+                        // TTS Toggle
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -988,146 +910,146 @@ fun SettingsScreen(
                 }
             }
 
-            // Group 4: Tasks & Risk-Tier Controls Header (S21: tools rendered as separate LazyColumn items)
-            item(key = "grp_tasks_header") {
+            // Group 4: Tasks & Risk-Tier Controls (Per-Tool Enable + Tier 2 "Run Instantly" Override)
+            item {
                 NeuSurface(
                     depth = 1,
                     shape = RoundedCornerShape(24.dp),
                     cornerRadiusDp = 24.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 56.dp) // S24
-                            .clickable { showTasksConfig = !showTasksConfig }
-                            .padding(18.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Device Tasks & Tier 2 Controls (${SkyToolCatalog.BuiltInTools.size})",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = spec.primaryText
-                            )
-                            Text(
-                                text = "Per-task on/off & instant toggle for calls/SMS",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = spec.mutedText
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showTasksConfig = !showTasksConfig },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Device Tasks & Tier 2 Controls",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = spec.primaryText
+                                )
+                                Text(
+                                    text = "Per-task on/off & instant toggle for calls/SMS",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = spec.mutedText
+                                )
+                            }
+                            Icon(
+                                imageVector = if (showTasksConfig) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = "Toggle task settings",
+                                tint = spec.primaryText
                             )
                         }
-                        Icon(
-                            imageVector = if (showTasksConfig) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = "Toggle task settings",
-                            tint = spec.primaryText
-                        )
-                    }
-                }
-            }
 
-            if (showTasksConfig) {
-                // S21: Lazy item per tool avoids composing all 24 cards at once.
-                items(SkyToolCatalog.BuiltInTools, key = { "tool_cfg_${it.name}" }) { tool ->
-                    val isEnabled = tool.name !in settings.disabledTools
-                    val isTier2 = tool.riskTier == ToolRiskTier.TIER_2
-                    val runInstantly = tool.name in settings.instantTier2Tools
+                        if (showTasksConfig) {
+                            SkyToolCatalog.BuiltInTools.forEach { tool ->
+                                val isEnabled = tool.name !in settings.disabledTools
+                                val isTier2 = tool.riskTier == ToolRiskTier.TIER_2
+                                val runInstantly = tool.name in settings.instantTier2Tools
 
-                    NeuSurface(
-                        depth = -1,
-                        useCachedShadowForList = true,
-                        shape = RoundedCornerShape(16.dp),
-                        cornerRadiusDp = 16.dp,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "${tool.title} (${tool.riskTier.displayName})",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = spec.primaryText
-                                    )
-                                    Text(
-                                        text = if (tool.isReversible) "Reversible (Supports Undo)" else "Non-reversible",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = spec.mutedText
-                                    )
-                                }
                                 NeuSurface(
-                                    depth = if (isEnabled) -1 else 1,
+                                    depth = -1,
                                     useCachedShadowForList = true,
-                                    shape = CircleShape,
+                                    shape = RoundedCornerShape(16.dp),
                                     cornerRadiusDp = 16.dp,
-                                    contentAlignment = Alignment.Center,
-                                    onClick = {
-                                        onUpdateSettings { state ->
-                                            val next = if (isEnabled) {
-                                                state.disabledTools + tool.name
-                                            } else {
-                                                state.disabledTools - tool.name
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "${tool.title} (${tool.riskTier.displayName})",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = spec.primaryText
+                                                )
+                                                Text(
+                                                    text = if (tool.isReversible) "Reversible (Supports Undo)" else "Non-reversible",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = spec.mutedText
+                                                )
                                             }
-                                            state.copy(disabledTools = next)
+                                            NeuSurface(
+                                                depth = if (isEnabled) -1 else 1,
+                                                useCachedShadowForList = true,
+                                                shape = CircleShape,
+                                                cornerRadiusDp = 16.dp,
+                                                contentAlignment = Alignment.Center,
+                                                onClick = {
+                                                    onUpdateSettings { state ->
+                                                        val next = if (isEnabled) {
+                                                            state.disabledTools + tool.name
+                                                        } else {
+                                                            state.disabledTools - tool.name
+                                                        }
+                                                        state.copy(disabledTools = next)
+                                                    }
+                                                }
+                                            ) {
+                                                Text(
+                                                    text = if (isEnabled) "Enabled" else "Off",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = if (isEnabled) spec.successText else spec.mutedText,
+                                                    maxLines = 1,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                                )
+                                            }
+                                        }
+
+                                        if (isTier2) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "Run instantly (skip 3s countdown)",
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = spec.warningText,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                NeuSurface(
+                                                    depth = if (runInstantly) -1 else 1,
+                                                    useCachedShadowForList = true,
+                                                    shape = CircleShape,
+                                                    cornerRadiusDp = 16.dp,
+                                                    contentAlignment = Alignment.Center,
+                                                    onClick = {
+                                                        onUpdateSettings { state ->
+                                                            val next = if (runInstantly) {
+                                                                state.instantTier2Tools - tool.name
+                                                            } else {
+                                                                state.instantTier2Tools + tool.name
+                                                            }
+                                                            state.copy(instantTier2Tools = next)
+                                                        }
+                                                    },
+                                                    modifier = Modifier.testTag("tier2_instant_${tool.name}")
+                                                ) {
+                                                    Text(
+                                                        text = if (runInstantly) "Instant" else "3s Countdown",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = if (runInstantly) spec.warningText else spec.accentText,
+                                                        maxLines = 1,
+                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
-                                ) {
-                                    Text(
-                                        text = if (isEnabled) "Enabled" else "Off",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (isEnabled) spec.successText else spec.mutedText,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                    )
-                                }
-                            }
-
-                            if (isTier2) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "Run instantly (skip 3s countdown)",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = if (isEnabled) spec.warningText else spec.mutedText,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    // S24: Disable Instant override when tool itself is Off.
-                                    NeuSurface(
-                                        depth = if (runInstantly) -1 else 1,
-                                        enabled = isEnabled,
-                                        useCachedShadowForList = true,
-                                        shape = CircleShape,
-                                        cornerRadiusDp = 16.dp,
-                                        contentAlignment = Alignment.Center,
-                                        onClick = {
-                                            onUpdateSettings { state ->
-                                                val next = if (runInstantly) {
-                                                    state.instantTier2Tools - tool.name
-                                                } else {
-                                                    state.instantTier2Tools + tool.name
-                                                }
-                                                state.copy(instantTier2Tools = next)
-                                            }
-                                        },
-                                        modifier = Modifier.testTag("tier2_instant_${tool.name}")
-                                    ) {
-                                        Text(
-                                            text = if (runInstantly) "Instant" else "3s Countdown",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = if (runInstantly && isEnabled) spec.warningText else spec.accentText,
-                                            maxLines = 1,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                        )
-                                    }
                                 }
                             }
                         }
@@ -1135,8 +1057,8 @@ fun SettingsScreen(
                 }
             }
 
-            // Group 5: Advanced
-            item(key = "grp_advanced") {
+            // Group 5: Advanced (Performance, Sampling, Diagnostics, Playground & Wipe Data)
+            item {
                 NeuSurface(
                     depth = 1,
                     shape = RoundedCornerShape(24.dp),
@@ -1150,7 +1072,6 @@ fun SettingsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 48.dp) // S24
                                 .clickable { showAdvanced = !showAdvanced }
                                 .testTag("settings_advanced_toggle"),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1170,6 +1091,10 @@ fun SettingsScreen(
                         }
 
                         if (showAdvanced) {
+                            val sysInfo = remember { LlamaNativeBridge.systemInfoOrNull() }
+                            val modelInfo = remember(installedModels, showAdvanced) {
+                                LlamaNativeBridge.loadedModelInfoOrNull()
+                            }
                             if (!sysInfo.isNullOrBlank() || !modelInfo.isNullOrBlank()) {
                                 NeuSurface(
                                     depth = -1,
@@ -1188,7 +1113,7 @@ fun SettingsScreen(
                                         )
                                         if (!sysInfo.isNullOrBlank()) {
                                             Text(
-                                                text = sysInfo ?: "",
+                                                text = sysInfo,
                                                 style = MaterialTheme.typography.labelMedium,
                                                 color = spec.mutedText
                                             )
@@ -1204,6 +1129,7 @@ fun SettingsScreen(
                                 }
                             }
 
+                            // Flash Attention toggle
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1241,19 +1167,18 @@ fun SettingsScreen(
                                 }
                             }
 
+                            // Threads slider (0 = Auto perf cores)
                             Column {
-                                val threadVal = threadsDraft.roundToInt().coerceIn(0, 12)
-                                val threadLabel = if (threadVal <= 0) "Auto (2–4 perf cores)" else "$threadVal"
+                                val threadLabel = if (settings.llmThreads <= 0) "Auto (perf cores)" else "${settings.llmThreads}"
                                 Text(
                                     text = "CPU Threads: $threadLabel",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = spec.primaryText
                                 )
                                 Slider(
-                                    value = threadsDraft,
-                                    onValueChange = { threadsDraft = it },
-                                    onValueChangeFinished = {
-                                        onUpdateSettings { it.copy(llmThreads = threadsDraft.roundToInt().coerceIn(0, 12)) }
+                                    value = settings.llmThreads.coerceIn(0, 12).toFloat(),
+                                    onValueChange = { v ->
+                                        onUpdateSettings { it.copy(llmThreads = v.toInt()) }
                                     },
                                     valueRange = 0f..12f,
                                     steps = 11,
@@ -1261,6 +1186,7 @@ fun SettingsScreen(
                                 )
                             }
 
+                            // Context size selector
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
                                     text = "Context Window: ${settings.llmContextSize} tokens",
@@ -1296,71 +1222,64 @@ fun SettingsScreen(
                                 }
                             }
 
+                            // Max Tokens slider
                             Column {
-                                val maxTokRounded = ((maxTokensDraft / 64f).roundToInt() * 64).coerceIn(128, 2048)
                                 Text(
-                                    text = "Max Output Tokens: $maxTokRounded",
+                                    text = "Max Output Tokens: ${settings.llmMaxTokens}",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = spec.primaryText
                                 )
                                 Slider(
-                                    value = maxTokensDraft,
-                                    onValueChange = { maxTokensDraft = it },
-                                    onValueChangeFinished = {
-                                        val snapped = ((maxTokensDraft / 64f).roundToInt() * 64).coerceIn(128, 2048)
-                                        onUpdateSettings { it.copy(llmMaxTokens = snapped) }
+                                    value = settings.llmMaxTokens.coerceIn(128, 2048).toFloat(),
+                                    onValueChange = { v ->
+                                        val rounded = ((v / 64f).toInt() * 64).coerceIn(128, 2048)
+                                        onUpdateSettings { it.copy(llmMaxTokens = rounded) }
                                     },
                                     valueRange = 128f..2048f,
                                     colors = sliderColors
                                 )
                             }
 
+                            // Temperature slider
                             Column {
                                 Text(
-                                    text = String.format(Locale.US, "Temperature: %.2f", tempDraft),
+                                    text = String.format(Locale.US, "Temperature: %.2f", settings.llmTemperature),
                                     style = MaterialTheme.typography.labelLarge,
                                     color = spec.primaryText
                                 )
                                 Slider(
-                                    value = tempDraft,
-                                    onValueChange = { tempDraft = it },
-                                    onValueChangeFinished = {
-                                        onUpdateSettings { it.copy(llmTemperature = tempDraft.coerceIn(0.0f, 1.5f)) }
-                                    },
+                                    value = settings.llmTemperature,
+                                    onValueChange = { v -> onUpdateSettings { it.copy(llmTemperature = v) } },
                                     valueRange = 0.0f..1.5f,
                                     colors = sliderColors
                                 )
                             }
 
+                            // Top-P slider
                             Column {
                                 Text(
-                                    text = String.format(Locale.US, "Top-P: %.2f", topPDraft),
+                                    text = String.format(Locale.US, "Top-P: %.2f", settings.llmTopP),
                                     style = MaterialTheme.typography.labelLarge,
                                     color = spec.primaryText
                                 )
                                 Slider(
-                                    value = topPDraft,
-                                    onValueChange = { topPDraft = it },
-                                    onValueChangeFinished = {
-                                        onUpdateSettings { it.copy(llmTopP = topPDraft.coerceIn(0.1f, 1.0f)) }
-                                    },
+                                    value = settings.llmTopP,
+                                    onValueChange = { v -> onUpdateSettings { it.copy(llmTopP = v) } },
                                     valueRange = 0.1f..1.0f,
                                     colors = sliderColors
                                 )
                             }
 
+                            // Repeat Penalty slider
                             Column {
                                 Text(
-                                    text = String.format(Locale.US, "Repeat Penalty: %.2f", repeatPenaltyDraft),
+                                    text = String.format(Locale.US, "Repeat Penalty: %.2f", settings.llmRepeatPenalty),
                                     style = MaterialTheme.typography.labelLarge,
                                     color = spec.primaryText
                                 )
                                 Slider(
-                                    value = repeatPenaltyDraft,
-                                    onValueChange = { repeatPenaltyDraft = it },
-                                    onValueChangeFinished = {
-                                        onUpdateSettings { it.copy(llmRepeatPenalty = repeatPenaltyDraft.coerceIn(1.0f, 1.4f)) }
-                                    },
+                                    value = settings.llmRepeatPenalty,
+                                    onValueChange = { v -> onUpdateSettings { it.copy(llmRepeatPenalty = v) } },
                                     valueRange = 1.0f..1.4f,
                                     colors = sliderColors
                                 )
@@ -1393,79 +1312,45 @@ fun SettingsScreen(
                                 }
                             }
 
-                            // S18: Explicit scope label + auto-timeout + Cancel action when armed.
-                            if (confirmWipe) {
+                            // Wipe All Data Button
+                            NeuSurface(
+                                depth = 1,
+                                shape = CircleShape,
+                                cornerRadiusDp = 20.dp,
+                                onClick = {
+                                    if (confirmWipe) {
+                                        onWipeAllData()
+                                        confirmWipe = false
+                                    } else {
+                                        confirmWipe = true
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_wipe_all_data_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    NeuSurface(
-                                        depth = 1,
-                                        shape = CircleShape,
-                                        cornerRadiusDp = 20.dp,
-                                        onClick = { confirmWipe = false },
-                                        modifier = Modifier.weight(1f),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "Cancel",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = spec.mutedText,
-                                            maxLines = 1,
-                                            modifier = Modifier.padding(vertical = 12.dp)
-                                        )
-                                    }
-                                    NeuSurface(
-                                        depth = 1,
-                                        shape = CircleShape,
-                                        cornerRadiusDp = 20.dp,
-                                        onClick = {
-                                            confirmWipe = false
-                                            onWipeAllData()
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteForever,
+                                        contentDescription = null,
+                                        tint = spec.errorText
+                                    )
+                                    Text(
+                                        text = if (confirmWipe) {
+                                            "Tap Again to Confirm Wipe"
+                                        } else {
+                                            "Wipe Chats, Memories, Models & Keys"
                                         },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("settings_wipe_all_data_button"),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "Confirm Wipe",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = spec.errorText,
-                                            maxLines = 1,
-                                            modifier = Modifier.padding(vertical = 12.dp)
-                                        )
-                                    }
-                                }
-                            } else {
-                                NeuSurface(
-                                    depth = 1,
-                                    shape = CircleShape,
-                                    cornerRadiusDp = 20.dp,
-                                    onClick = { confirmWipe = true },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("settings_wipe_all_data_button"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.DeleteForever,
-                                            contentDescription = null,
-                                            tint = spec.errorText
-                                        )
-                                        Text(
-                                            text = "Wipe Chats, To-Dos, Notes, Memories, Logs, Models & Keys",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = spec.errorText,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = spec.errorText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         }
@@ -1490,8 +1375,6 @@ fun AboutSkyScreen(
             .background(spec.bg)
             .windowInsetsPadding(WindowInsets.statusBars)
             .windowInsetsPadding(WindowInsets.navigationBars)
-            .imePadding() // VA2
-            .verticalScroll(rememberScrollState()) // S19
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -1541,20 +1424,19 @@ fun AboutSkyScreen(
                     color = spec.primaryText,
                     textAlign = TextAlign.Center
                 )
-                // VA5: Accurate description noting Android SpeechRecognizer fallback behavior.
                 Text(
-                    text = "Package: com.sky.assistant · Local-First AI Assistant",
+                    text = "Package: com.sky.assistant · 100% On-Device AI Inference",
                     style = MaterialTheme.typography.labelMedium,
                     color = spec.accentText,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center
                 )
                 Text(
-                    text = "• Speech Input: Android SpeechRecognizer (prefers on-device recognition on Android 13+ when supported; falls back to the system recognizer if unavailable)\n" +
-                        "• Task & Embedding Engine: Local intent router & 384-d semantic vectors (native Needle/Whistle stub ready for libneedle.a)\n" +
-                        "• Conversational Reply Engine: llama.cpp JNI (libllama_jni.so) with KV cache reuse, Flash Attention AUTO, OpenMP support, and dynamic perf-core threads\n" +
-                        "• Memory: Persistent on-device Room database (always skipped in Ghost Mode)\n" +
-                        "• Privacy: Zero Sky analytics or telemetry. Network is used only for Hugging Face downloads, OAuth sign-in, and explicit web searches.",
+                    text = "• Speech Engine: Android SpeechRecognizer (16 kHz voice input)\n" +
+                        "• Task & Embedding Engine: Local intent router & 384-d semantic vectors (needle3.cact / whistle.cact ready)\n" +
+                        "• Conversational Reply Engine: llama.cpp JNI (libllama_jni.so) with KV cache reuse, Flash Attention AUTO, and dynamic perf-core thread detection\n" +
+                        "• Memory: Persistent on-device Memory store (always skipped in Ghost Mode)\n" +
+                        "• Privacy: Zero analytics or telemetry. Network is used only for Hugging Face downloads and explicit web searches.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = spec.mutedText
                 )
