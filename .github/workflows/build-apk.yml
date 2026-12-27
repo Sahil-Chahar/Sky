@@ -134,20 +134,23 @@ jobs:
 
       - name: Verify Fast APK
         run: |
-          set -euo pipefail
-          APK="app/build/outputs/apk/fast/app-fast.apk"
-          RELEASE_APK="app/build/outputs/apk/fast/Sky-arm64-v8a-fast.apk"
-          test -s "$APK"
-          BUILD_TOOLS="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/36.0.0"
-          "$BUILD_TOOLS/zipalign" -c 4 "$APK"
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
-          "$BUILD_TOOLS/aapt2" dump badging "$APK" > /tmp/sky_badging.txt
-          head -n 30 /tmp/sky_badging.txt
-          NDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/29.0.13113456"
-          READELF="$(find "$NDK_ROOT/toolchains/llvm/prebuilt" -name llvm-readelf -type f | head -n 1)"
-          test -n "$READELF"
           set +e
-          python3 - "$APK" "$READELF" 2>&1 <<'PY' | tee /tmp/verify_apk.log
+          set -uo pipefail
+          {
+            set -e
+            APK="app/build/outputs/apk/fast/app-fast.apk"
+            RELEASE_APK="app/build/outputs/apk/fast/Sky-arm64-v8a-fast.apk"
+            test -s "$APK"
+            BUILD_TOOLS="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/36.0.0"
+            "$BUILD_TOOLS/zipalign" -c 4 "$APK"
+            "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+            "$BUILD_TOOLS/aapt2" dump badging "$APK" > /tmp/sky_badging.txt
+            head -n 30 /tmp/sky_badging.txt || true
+            NDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/29.0.13113456"
+            READELF="$(find "$NDK_ROOT/toolchains/llvm/prebuilt" -name llvm-readelf -type f -print -quit)"
+            echo "READELF=$READELF"
+            test -n "$READELF"
+            python3 - "$APK" "$READELF" <<'PY'
           import os, re, subprocess, sys, tempfile, zipfile
           apk, readelf = sys.argv[1], sys.argv[2]
           sys_libs = {
@@ -199,6 +202,7 @@ jobs:
               print(msg)
               print("::notice title=VerifyFast::" + msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
           PY
+          } 2>&1 | tee /tmp/verify_apk.log
           RC=${PIPESTATUS[0]}
           if [ "$RC" -ne 0 ]; then
             python3 - <<'PY'
@@ -208,7 +212,7 @@ jobs:
           PY
             exit "$RC"
           fi
-          cp "$APK" "$RELEASE_APK"
+          cp "app/build/outputs/apk/fast/app-fast.apk" "app/build/outputs/apk/fast/Sky-arm64-v8a-fast.apk"
 
       - name: Upload Test/Lint Reports on Failure
         if: failure()
